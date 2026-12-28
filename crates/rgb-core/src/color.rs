@@ -18,8 +18,8 @@ impl Rgb {
         g: 255,
         b: 255,
     };
-    /// Nick's Galahad II static purple (`#5A2378`).
-    pub const NICK_PURPLE: Self = Self {
+    /// Default static purple (`#5A2378`).
+    pub const DEFAULT_PURPLE: Self = Self {
         r: 0x5A,
         g: 0x23,
         b: 0x78,
@@ -96,8 +96,8 @@ mod tests {
 
     #[test]
     fn parses_hex_with_and_without_hash() {
-        assert_eq!(Rgb::from_hex("#5A2378").unwrap(), Rgb::NICK_PURPLE);
-        assert_eq!(Rgb::from_hex("5a2378").unwrap(), Rgb::NICK_PURPLE);
+        assert_eq!(Rgb::from_hex("#5A2378").unwrap(), Rgb::DEFAULT_PURPLE);
+        assert_eq!(Rgb::from_hex("5a2378").unwrap(), Rgb::DEFAULT_PURPLE);
         assert!(Rgb::from_hex("nope").is_err());
     }
 

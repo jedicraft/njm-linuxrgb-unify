@@ -47,7 +47,11 @@ pub fn snapshot_to_profile(
         if ownership.openrgb_should_skip(&id, &device.name) {
             continue;
         }
-        let fill = device.colors.first().copied().unwrap_or(Rgb::NICK_PURPLE);
+        let fill = device
+            .colors
+            .first()
+            .copied()
+            .unwrap_or(Rgb::DEFAULT_PURPLE);
         let effect = if device.active_mode.eq_ignore_ascii_case("off") {
             Effect::Off
         } else if device.active_mode.eq_ignore_ascii_case("direct") && device.colors.len() > 1 {
@@ -385,7 +389,7 @@ mod tests {
                 serial: "9876543210".into(),
                 location: "HID: /dev/hidraw6".into(),
                 active_mode: "Static".into(),
-                colors: vec![Rgb::NICK_PURPLE; 5],
+                colors: vec![Rgb::DEFAULT_PURPLE; 5],
                 zones: vec![
                     ("Aura Mainboard".into(), 1),
                     ("Aura Addressable 1".into(), 1),
@@ -404,7 +408,8 @@ mod tests {
         let bytes = encode_test_orp(&devices);
         let parsed = parse_orp(&bytes).unwrap();
         assert_eq!(parsed.len(), 2);
-        let profile = import_openrgb_orp_bytes(&bytes, &OwnershipTable::nick_defaults()).unwrap();
+        let profile =
+            import_openrgb_orp_bytes(&bytes, &OwnershipTable::hardware_defaults()).unwrap();
         assert_eq!(profile.devices.len(), 1);
         assert!(profile
             .devices

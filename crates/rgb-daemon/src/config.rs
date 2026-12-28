@@ -14,10 +14,14 @@ pub struct DaemonConfig {
     pub openrgb_host: String,
     #[serde(default = "default_openrgb_port")]
     pub openrgb_port: u16,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub manage_openrgb: bool,
-    #[serde(default = "default_openrgb_appimage")]
-    pub openrgb_appimage: PathBuf,
+    /// Optional explicit OpenRGB executable. Auto-discovered when unset.
+    #[serde(default)]
+    pub openrgb_bin: Option<PathBuf>,
+    /// Optional explicit OpenRGB AppImage. Auto-discovered when unset.
+    #[serde(default)]
+    pub openrgb_appimage: Option<PathBuf>,
     #[serde(default = "default_lianli_socket")]
     pub lianli_socket: PathBuf,
     #[serde(default = "default_lianli_config")]
@@ -37,16 +41,13 @@ fn default_profile_dir() -> PathBuf {
     PathBuf::from("/etc/rgb-master/profiles")
 }
 fn default_profile() -> String {
-    "nick-default".into()
+    "default".into()
 }
 fn default_openrgb_host() -> String {
     "127.0.0.1".into()
 }
 fn default_openrgb_port() -> u16 {
     6742
-}
-fn default_openrgb_appimage() -> PathBuf {
-    PathBuf::from("/home/jedicraft/Applications/OpenRGB_1.0rc2_x86_64_0fca93e.AppImage")
 }
 fn default_lianli_socket() -> PathBuf {
     PathBuf::from("/run/lianli/lianli-daemon.sock")
@@ -73,7 +74,8 @@ impl Default for DaemonConfig {
             openrgb_host: default_openrgb_host(),
             openrgb_port: default_openrgb_port(),
             manage_openrgb: true,
-            openrgb_appimage: default_openrgb_appimage(),
+            openrgb_bin: None,
+            openrgb_appimage: None,
             lianli_socket: default_lianli_socket(),
             lianli_config: default_lianli_config(),
             lianli_openrgb_fallback: true,

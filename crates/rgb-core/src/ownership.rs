@@ -14,26 +14,18 @@ impl OwnershipTable {
         Self::default()
     }
 
-    /// Nick's desktop defaults: G512 owned by rgb-g512, Galahad II by lianli-daemon,
+    /// Hardware defaults: G512/G513 owned by rgb-g512, Galahad II by lianli-daemon,
     /// everything else by OpenRGB.
-    pub fn nick_defaults() -> Self {
+    pub fn hardware_defaults() -> Self {
         let mut table = Self::new();
-        table.assign(
-            DeviceId::from_usb(0x046d, 0xc33c, Some("0C76315F3931")),
-            BackendKind::G512,
-        );
         table.assign(DeviceId::new("usb:046d:c33c"), BackendKind::G512);
+        table.assign(DeviceId::new("usb:046d:c342"), BackendKind::G512);
         table.assign(DeviceId::new("g512"), BackendKind::G512);
-        table.assign(DeviceId::new("hid:0416:7395:1-10.1"), BackendKind::LianLi);
+        table.assign(DeviceId::new("usb:0416:7395"), BackendKind::LianLi);
+        table.assign(DeviceId::new("hid:0416:7395"), BackendKind::LianLi);
         table.assign(DeviceId::new("lianli-galahad"), BackendKind::LianLi);
-        table.assign(
-            DeviceId::from_usb(0x0b05, 0x18f3, Some("9876543210")),
-            BackendKind::OpenRgb,
-        );
-        table.assign(
-            DeviceId::from_usb(0x1532, 0x0c02, Some("382416V02101054")),
-            BackendKind::OpenRgb,
-        );
+        table.assign(DeviceId::new("usb:0b05:18f3"), BackendKind::OpenRgb);
+        table.assign(DeviceId::new("usb:1532:0c02"), BackendKind::OpenRgb);
         for addr in [0x70, 0x71, 0x72, 0x73] {
             table.assign(DeviceId::from_i2c("i2c-3", addr), BackendKind::OpenRgb);
         }
@@ -99,8 +91,8 @@ mod tests {
 
     #[test]
     fn g512_and_galahad_are_not_owned_by_openrgb() {
-        let table = OwnershipTable::nick_defaults();
-        let g512 = DeviceId::from_usb(0x046d, 0xc33c, Some("0C76315F3931"));
+        let table = OwnershipTable::hardware_defaults();
+        let g512 = DeviceId::from_usb(0x046d, 0xc33c, Some("KEYBOARD"));
         let aio = DeviceId::new("hid:0416:7395:1-10.1");
         assert_eq!(table.owner_of(&g512), Some(BackendKind::G512));
         assert_eq!(table.owner_of(&aio), Some(BackendKind::LianLi));

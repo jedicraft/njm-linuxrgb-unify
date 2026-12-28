@@ -70,11 +70,11 @@ fn static_device(id: &str, backend: BackendKind) -> DeviceSetting {
             name: "All".into(),
             index: Some(0),
             effect: Effect::Static {
-                color: Rgb::NICK_PURPLE,
+                color: Rgb::DEFAULT_PURPLE,
             },
         }],
         effect: Some(Effect::Static {
-            color: Rgb::NICK_PURPLE,
+            color: Rgb::DEFAULT_PURPLE,
         }),
         lcd: None,
     }
@@ -202,17 +202,17 @@ fn engine_rejects_profile_backend_that_is_not_the_owner() {
 fn profile_toml_and_json_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let store = ProfileStore::new(dir.path());
-    let mut profile = Profile::new("nick-default");
+    let mut profile = Profile::new("default");
     profile.description = Some("round trip".into());
     profile
         .devices
         .insert("g512".into(), static_device("g512", BackendKind::G512));
     let path = store.save(&profile).unwrap();
-    let loaded = store.load("nick-default").unwrap();
+    let loaded = store.load("default").unwrap();
     assert_eq!(loaded.name, profile.name);
     assert_eq!(loaded.devices.len(), 1);
 
-    let json_path = dir.path().join("nick-default.json");
+    let json_path = dir.path().join("default.json");
     save_profile_file(&json_path, &profile).unwrap();
     let loaded_json = load_profile_file(&json_path).unwrap();
     assert_eq!(loaded_json.devices["g512"].backend, BackendKind::G512);
@@ -221,7 +221,7 @@ fn profile_toml_and_json_round_trip() {
 
 #[test]
 fn sample_profile_lists_eight_devices() {
-    let raw = include_str!("../../../profiles/nick-default.toml");
+    let raw = include_str!("../../../profiles/default.toml");
     let profile: Profile = toml::from_str(raw).unwrap();
     profile.validate().unwrap();
     assert_eq!(profile.devices.len(), 8);

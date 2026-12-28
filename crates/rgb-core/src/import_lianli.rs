@@ -61,7 +61,7 @@ struct LianLiEffect {
     brightness: Option<u8>,
 }
 
-/// Import Nick's Lian Li config into a unified profile fragment.
+/// Import a lianli-daemon config.json into a unified profile fragment.
 pub fn import_lianli_config(path: &Path) -> Result<Profile> {
     let raw = fs::read_to_string(path)?;
     import_lianli_json(&raw)
@@ -166,7 +166,7 @@ fn map_lianli_effect(effect: &LianLiEffect) -> Effect {
         .first()
         .copied()
         .map(Rgb::from)
-        .unwrap_or(Rgb::NICK_PURPLE);
+        .unwrap_or(Rgb::DEFAULT_PURPLE);
     match effect.mode.to_ascii_lowercase().as_str() {
         "off" => Effect::Off,
         "static" => Effect::Static { color },
@@ -215,7 +215,7 @@ mod tests {
     }"##;
 
     #[test]
-    fn imports_nick_purple_zones_and_lcd() {
+    fn imports_purple_zones_and_lcd() {
         let profile = import_lianli_json(SAMPLE).unwrap();
         let device = profile
             .devices
@@ -226,13 +226,13 @@ mod tests {
         assert_eq!(
             device.zones[0].effect,
             Effect::Static {
-                color: Rgb::NICK_PURPLE
+                color: Rgb::DEFAULT_PURPLE
             }
         );
         let lcd = device.lcd.as_ref().unwrap();
         assert_eq!(lcd.brightness, Some(80));
         assert_eq!(lcd.fps, Some(30.0));
         assert_eq!(lcd.media_type.as_deref(), Some("video"));
-        assert_eq!(lcd.overlay_color, Some(Rgb::NICK_PURPLE));
+        assert_eq!(lcd.overlay_color, Some(Rgb::DEFAULT_PURPLE));
     }
 }

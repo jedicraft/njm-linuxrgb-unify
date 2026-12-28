@@ -3,13 +3,13 @@ use rgb_core::ipc::{DaemonRequest, DaemonResponse};
 #[test]
 fn daemon_request_json_round_trip() {
     let apply = DaemonRequest::Apply {
-        profile: "nick-default".into(),
+        profile: "default".into(),
     };
     let encoded = serde_json::to_string(&apply).unwrap();
     assert!(encoded.contains("apply"));
     let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
     match decoded {
-        DaemonRequest::Apply { profile } => assert_eq!(profile, "nick-default"),
+        DaemonRequest::Apply { profile } => assert_eq!(profile, "default"),
         other => panic!("unexpected {other:?}"),
     }
 

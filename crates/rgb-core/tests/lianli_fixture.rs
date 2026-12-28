@@ -11,7 +11,7 @@ fn imports_testdata_lianli_config() {
     assert_eq!(
         device.zones[0].effect,
         Effect::Static {
-            color: Rgb::NICK_PURPLE
+            color: Rgb::DEFAULT_PURPLE
         }
     );
     assert_eq!(device.lcd.as_ref().unwrap().brightness, Some(80));

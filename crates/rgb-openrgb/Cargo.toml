@@ -4,7 +4,6 @@ description = "OpenRGB SDK TCP client (protocol v5) implementing LightingBackend
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
 authors.workspace = true
 
 [dependencies]

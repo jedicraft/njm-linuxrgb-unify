@@ -13,8 +13,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/jedicraft/njm-linuxrgb-unify"
-authors = ["Nick McCarthy"]
+authors = ["rgb-master contributors"]
 
 [workspace.dependencies]
 rgb-core = { path = "crates/rgb-core" }

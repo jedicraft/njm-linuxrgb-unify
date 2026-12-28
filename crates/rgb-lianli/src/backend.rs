@@ -46,12 +46,29 @@ impl LianLiBackend {
         self.client.daemon_info().is_ok()
     }
 
+    fn resolve_device_id(&mut self, setting: &DeviceSetting) -> String {
+        if let Some(serial) = &setting.match_by.serial {
+            return serial.clone();
+        }
+        if let Ok(devices) = self.client.list_devices() {
+            if let Some(device) = devices.into_iter().find(|device| {
+                device.device_id == setting.id
+                    || device.pid == 0x7395
+                    || device.vid == 0x0416
+                    || device
+                        .serial
+                        .as_deref()
+                        .map(|serial| serial.contains("0416:7395"))
+                        .unwrap_or(false)
+            }) {
+                return device.device_id;
+            }
+        }
+        setting.id.clone()
+    }
+
     fn apply_native(&mut self, setting: &DeviceSetting) -> Result<()> {
-        let device_id = setting
-            .match_by
-            .serial
-            .clone()
-            .unwrap_or_else(|| setting.id.clone());
+        let device_id = self.resolve_device_id(setting);
         if setting.zones.is_empty() {
             let effect = setting.fallback_effect();
             self.apply_zone_effect(&device_id, 0, &effect)?;
@@ -68,7 +85,7 @@ impl LianLiBackend {
     fn apply_zone_effect(&mut self, device_id: &str, zone: u8, effect: &Effect) -> Result<()> {
         match effect {
             Effect::Direct { fill, colors } => {
-                let fill = fill.unwrap_or(Rgb::NICK_PURPLE);
+                let fill = fill.unwrap_or(Rgb::DEFAULT_PURPLE);
                 let count = if zone == 1 { 24 } else { 12 };
                 let mut leds = vec![fill.as_array(); count];
                 for (key, color) in colors {
@@ -171,10 +188,17 @@ impl LcdControl for LianLiBackend {
                 "LCD control requires lianli-daemon native Unix socket IPC",
             ));
         }
-        let serial = setting
-            .serial
-            .clone()
-            .unwrap_or_else(|| device_id.to_string());
+        let serial = if let Some(serial) = setting.serial.clone() {
+            serial
+        } else if let Ok(devices) = self.client.list_devices() {
+            devices
+                .into_iter()
+                .find(|device| device.pid == 0x7395 || device.vid == 0x0416)
+                .map(|device| device.device_id)
+                .unwrap_or_else(|| device_id.to_string())
+        } else {
+            device_id.to_string()
+        };
         if setting.media_type.is_some() || setting.media_path.is_some() || setting.theme.is_some() {
             let media_type = setting
                 .media_type
@@ -218,7 +242,7 @@ fn map_effect(effect: &Effect) -> RgbEffect {
         Effect::Breathing { color, .. } => RgbEffect::breathing(color.as_array()),
         Effect::Cycle { .. } => RgbEffect::cycle(),
         Effect::Direct { fill, .. } => {
-            RgbEffect::static_color(fill.unwrap_or(Rgb::NICK_PURPLE).as_array())
+            RgbEffect::static_color(fill.unwrap_or(Rgb::DEFAULT_PURPLE).as_array())
         }
         Effect::Mode {
             name,
@@ -227,7 +251,7 @@ fn map_effect(effect: &Effect) -> RgbEffect {
             brightness,
         } => RgbEffect {
             mode: name.clone(),
-            colors: vec![color.unwrap_or(Rgb::NICK_PURPLE).as_array()],
+            colors: vec![color.unwrap_or(Rgb::DEFAULT_PURPLE).as_array()],
             speed: speed.unwrap_or(2) as u8,
             brightness: brightness.unwrap_or(4) as u8,
             direction: "Clockwise".into(),

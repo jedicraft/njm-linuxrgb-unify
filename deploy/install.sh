@@ -26,11 +26,11 @@ else
   echo "Keeping existing /etc/rgb-master/config.toml"
 fi
 
-if [ ! -f /etc/rgb-master/profiles/nick-default.toml ]; then
-  install -m 0644 "$ROOT/profiles/nick-default.toml" /etc/rgb-master/profiles/nick-default.toml
-  echo "Wrote /etc/rgb-master/profiles/nick-default.toml"
+if [ ! -f /etc/rgb-master/profiles/default.toml ]; then
+  install -m 0644 "$ROOT/profiles/default.toml" /etc/rgb-master/profiles/default.toml
+  echo "Wrote /etc/rgb-master/profiles/default.toml"
 else
-  echo "Keeping existing nick-default.toml"
+  echo "Keeping existing default.toml"
 fi
 
 install -m 0644 "$ROOT/deploy/rgb-master.service" /etc/systemd/system/rgb-master.service
@@ -45,6 +45,6 @@ systemctl enable rgb-master.service rgb-master-resume.service
 
 echo
 echo "Installed rgb-master."
-echo "Edit /etc/rgb-master/config.toml if the OpenRGB AppImage path differs."
+echo "OpenRGB is auto-discovered; set openrgb_bin or RGB_MASTER_OPENRGB_BIN to override."
 echo "Start with: systemctl start rgb-master.service"
 echo "lianli-daemon-system.service was left untouched."

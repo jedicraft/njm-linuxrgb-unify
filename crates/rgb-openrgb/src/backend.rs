@@ -135,7 +135,7 @@ fn apply_to_controller(
             set_named_mode(backend, controller, &["Static", "Direct"], color, true)
         }
         Effect::Direct { fill, colors } => {
-            let fill = fill.unwrap_or(Rgb::NICK_PURPLE);
+            let fill = fill.unwrap_or(Rgb::DEFAULT_PURPLE);
             set_named_mode(backend, controller, &["Direct", "Static"], fill, true)?;
             let mut led_colors =
                 vec![fill; controller.leds.len().max(controller.colors.len()).max(1)];
@@ -165,14 +165,14 @@ fn apply_to_controller(
             backend,
             controller,
             &["Spectrum Cycle", "Rainbow", "Color Cycle", "Static"],
-            Rgb::NICK_PURPLE,
+            Rgb::DEFAULT_PURPLE,
             false,
         ),
         Effect::Mode { name, color, .. } => set_named_mode(
             backend,
             controller,
             &[&name, "Static"],
-            color.unwrap_or(Rgb::NICK_PURPLE),
+            color.unwrap_or(Rgb::DEFAULT_PURPLE),
             color.is_some(),
         ),
     }?;

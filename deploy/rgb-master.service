@@ -1,6 +1,5 @@
 [Unit]
 Description=rgb-master unified RGB and Galahad II LCD daemon
-Documentation=https://github.com/jedicraft/njm-linuxrgb-unify
 After=lianli-daemon-system.service
 Wants=lianli-daemon-system.service
 

@@ -4,7 +4,6 @@ description = "rgb-master CLI client for the rgb-masterd Unix socket"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
 authors.workspace = true
 
 [[bin]]

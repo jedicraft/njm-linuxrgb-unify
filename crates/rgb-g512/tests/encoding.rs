@@ -19,7 +19,7 @@ fn commit_packet_matches_g810_led() {
 
 #[test]
 fn native_effect_packets_for_all_modes() {
-    let color = Rgb::NICK_PURPLE;
+    let color = Rgb::DEFAULT_PURPLE;
     let static_keys = native_effect_packet(NativeEffect::Static, EffectPart::Keys, color, 0);
     assert_eq!(&static_keys[0..6], &[0x11, 0xff, 0x0d, 0x3c, 0x00, 0x01]);
     assert_eq!(&static_keys[6..9], &[0x5A, 0x23, 0x78]);
@@ -47,10 +47,10 @@ fn per_key_direct_packets_use_g512_headers() {
     assert_eq!(esc.code(), 0x29);
 
     let reports = encode_key_colors(&[
-        (logo, Rgb::NICK_PURPLE),
+        (logo, Rgb::DEFAULT_PURPLE),
         (caps, Rgb::WHITE),
         (mute, Rgb::new(255, 0, 0)),
-        (esc, Rgb::NICK_PURPLE),
+        (esc, Rgb::DEFAULT_PURPLE),
         (lookup_key("a").unwrap(), Rgb::new(0, 255, 0)),
     ]);
     assert!(reports
@@ -73,13 +73,13 @@ fn backend_records_static_and_direct_sequences() {
     let mut backend = G512Backend::new(RecordingTransport::default());
     backend
         .apply_effect(&Effect::Static {
-            color: Rgb::NICK_PURPLE,
+            color: Rgb::DEFAULT_PURPLE,
         })
         .unwrap();
     backend.apply_effect(&Effect::Off).unwrap();
     backend
         .apply_effect(&Effect::Breathing {
-            color: Rgb::NICK_PURPLE,
+            color: Rgb::DEFAULT_PURPLE,
             period_ms: 1500,
         })
         .unwrap();
@@ -88,7 +88,7 @@ fn backend_records_static_and_direct_sequences() {
         .unwrap();
 
     let mut colors = BTreeMap::new();
-    colors.insert("esc".into(), Rgb::NICK_PURPLE);
+    colors.insert("esc".into(), Rgb::DEFAULT_PURPLE);
     colors.insert("f1".into(), Rgb::WHITE);
     backend
         .apply_effect(&Effect::Direct {

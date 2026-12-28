@@ -4,8 +4,11 @@ description = "rgb-masterd system daemon hosting the unified lighting engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
 authors.workspace = true
+
+[lib]
+name = "rgb_daemon"
+path = "src/lib.rs"
 
 [[bin]]
 name = "rgb-masterd"

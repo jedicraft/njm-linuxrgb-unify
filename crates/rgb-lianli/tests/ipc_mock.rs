@@ -213,14 +213,14 @@ fn backend_applies_rgb_and_lcd_over_unix_socket() {
                     name: "Pump block".into(),
                     index: Some(0),
                     effect: Effect::Static {
-                        color: Rgb::NICK_PURPLE,
+                        color: Rgb::DEFAULT_PURPLE,
                     },
                 },
                 ZoneSetting {
                     name: "Cooler fans".into(),
                     index: Some(1),
                     effect: Effect::Static {
-                        color: Rgb::NICK_PURPLE,
+                        color: Rgb::DEFAULT_PURPLE,
                     },
                 },
             ],
@@ -237,7 +237,7 @@ fn backend_applies_rgb_and_lcd_over_unix_socket() {
                 media_type: Some("video".into()),
                 media_path: Some("/var/lib/lianli/media/loop.mp4".into()),
                 fps: Some(30.0),
-                overlay_color: Some(Rgb::NICK_PURPLE),
+                overlay_color: Some(Rgb::DEFAULT_PURPLE),
                 serial: Some("hid:0416:7395:1-10.1".into()),
                 ..LcdSetting::default()
             },

@@ -26,7 +26,7 @@ pub struct DaemonRuntime {
 
 impl DaemonRuntime {
     pub fn new(config: DaemonConfig) -> Self {
-        let ownership = OwnershipTable::nick_defaults();
+        let ownership = OwnershipTable::hardware_defaults();
         let mut engine = Engine::new(ownership.clone());
         engine.register_backend(Box::new(OpenRgbBackend::new(
             config.openrgb_host.clone(),

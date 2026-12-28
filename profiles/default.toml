@@ -1,17 +1,15 @@
-name = "nick-default"
-description = "Nick McCarthy desktop: purple static lighting plus Galahad II LCD video"
+name = "default"
+description = "Default purple static lighting plus Galahad II LCD settings"
 
 [devices.z790]
-id = "usb:0b05:18f3:9876543210"
+id = "usb:0b05:18f3"
 name = "ASUS ROG MAXIMUS Z790 DARK HERO"
 backend = "open-rgb"
 
 [devices.z790.match_by]
 name = "MAXIMUS Z790"
-serial = "9876543210"
 vid = "0b05"
 pid = "18f3"
-hidraw = "/dev/hidraw6"
 
 [devices.z790.effect]
 type = "static"
@@ -91,16 +89,14 @@ type = "static"
 color = { r = 90, g = 35, b = 120 }
 
 [devices.goliathus]
-id = "usb:1532:0c02:382416V02101054"
+id = "usb:1532:0c02"
 name = "Razer Goliathus Extended Chroma"
 backend = "open-rgb"
 
 [devices.goliathus.match_by]
 name = "Goliathus"
-serial = "382416V02101054"
 vid = "1532"
 pid = "0c02"
-hidraw = "/dev/hidraw10"
 
 [devices.goliathus.effect]
 type = "static"
@@ -112,31 +108,27 @@ index = 0
 effect = { type = "static", color = { r = 90, g = 35, b = 120 } }
 
 [devices.g512]
-id = "usb:046d:c33c:0C76315F3931"
+id = "usb:046d:c33c"
 name = "Logitech G512 RGB"
 backend = "g512"
 
 [devices.g512.match_by]
 name = "G513 RGB MECHANICAL GAMING KEYBOARD"
-serial = "0C76315F3931"
 vid = "046d"
 pid = "c33c"
-hidraw = "/dev/hidraw14"
 
 [devices.g512.effect]
 type = "static"
 color = { r = 90, g = 35, b = 120 }
 
 [devices.galahad]
-id = "hid:0416:7395:1-10.1"
+id = "usb:0416:7395"
 name = "Lian Li Galahad II LCD"
 backend = "lian-li"
 
 [devices.galahad.match_by]
-serial = "hid:0416:7395:1-10.1"
 vid = "0416"
 pid = "7395"
-hidraw = "/dev/hidraw7"
 
 [[devices.galahad.zones]]
 name = "Pump block"
@@ -151,8 +143,9 @@ effect = { type = "static", color = { r = 90, g = 35, b = 120 } }
 [devices.galahad.lcd]
 brightness = 80
 media_type = "video"
-media_path = "/var/lib/lianli/media/loop.mp4"
+# Optional: set this to a local video/GIF/image. Leave unset to keep the
+# current lianli-daemon LCD media and only apply brightness/overlay.
+# media_path = "/var/lib/lianli/media/example.mp4"
 fps = 30.0
 overlay_color = { r = 90, g = 35, b = 120 }
 orientation = 0.0
-serial = "hid:0416:7395:1-10.1"

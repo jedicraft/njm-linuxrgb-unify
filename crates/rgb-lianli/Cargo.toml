@@ -4,7 +4,6 @@ description = "lianli-daemon Unix socket JSON IPC client for Galahad II RGB and 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
 authors.workspace = true
 
 [dependencies]

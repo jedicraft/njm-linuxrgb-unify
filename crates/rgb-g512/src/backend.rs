@@ -71,12 +71,12 @@ impl<T: HidTransport> G512Backend<T> {
             Effect::Mode { name, color, .. } => match name.to_ascii_lowercase().as_str() {
                 "off" => self.apply_effect(&Effect::Off),
                 "breathing" => self.apply_effect(&Effect::Breathing {
-                    color: color.unwrap_or(Rgb::NICK_PURPLE),
+                    color: color.unwrap_or(Rgb::DEFAULT_PURPLE),
                     period_ms: 2000,
                 }),
                 "cycle" => self.apply_effect(&Effect::Cycle { period_ms: 2000 }),
                 _ => self.apply_effect(&Effect::Static {
-                    color: color.unwrap_or(Rgb::NICK_PURPLE),
+                    color: color.unwrap_or(Rgb::DEFAULT_PURPLE),
                 }),
             },
         }
@@ -136,13 +136,13 @@ impl<T: HidTransport> LightingBackend for G512Backend<T> {
     }
 
     fn discover(&mut self) -> Result<Vec<DiscoveredDevice>> {
-        let serial = self.serial.clone().unwrap_or_else(|| "0C76315F3931".into());
+        let serial = self.serial.clone();
         Ok(vec![DiscoveredDevice {
-            id: DeviceId::from_usb(0x046d, 0xc33c, Some(&serial)),
+            id: DeviceId::from_usb(0x046d, 0xc33c, serial.as_deref()),
             name: "Logitech G512 RGB".into(),
             backend: BackendKind::G512,
             vendor: Some("Logitech".into()),
-            serial: Some(serial),
+            serial,
             location: None,
             zones: vec![
                 ZoneInfo {

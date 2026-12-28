@@ -1,3 +1,4 @@
+use crate::openrgb_discover::is_ephemeral_mount;
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -14,15 +15,15 @@ pub fn openrgb_listening(host: &str, port: u16) -> bool {
     .is_ok()
 }
 
-/// Launch OpenRGB from the real AppImage path, never a `/tmp/.mount_OpenRG*` leftover.
-pub fn launch_openrgb(appimage: &Path, port: u16) -> anyhow::Result<Child> {
-    if !appimage.exists() {
-        anyhow::bail!("OpenRGB AppImage not found at {}", appimage.display());
+/// Launch OpenRGB from a resolved binary or AppImage, never a `/tmp/.mount_OpenRG*` leftover.
+pub fn launch_openrgb(binary: &Path, port: u16) -> anyhow::Result<Child> {
+    if !binary.exists() {
+        anyhow::bail!("OpenRGB executable not found at {}", binary.display());
     }
-    let path = appimage
+    let path = binary
         .canonicalize()
-        .unwrap_or_else(|_| appimage.to_path_buf());
-    if path.to_string_lossy().contains("/tmp/.mount_OpenRG") {
+        .unwrap_or_else(|_| binary.to_path_buf());
+    if is_ephemeral_mount(&path) || is_ephemeral_mount(binary) {
         anyhow::bail!(
             "refusing to launch OpenRGB from temporary mount {}",
             path.display()

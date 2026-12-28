@@ -34,8 +34,8 @@ fn sample_controllers() -> Vec<OpenRgbController> {
             location: "HID: /dev/hidraw6".into(),
             active_mode: 0,
             modes: vec![
-                sample_mode("Static", Rgb::NICK_PURPLE),
-                sample_mode("Direct", Rgb::NICK_PURPLE),
+                sample_mode("Static", Rgb::DEFAULT_PURPLE),
+                sample_mode("Direct", Rgb::DEFAULT_PURPLE),
                 sample_mode("Off", Rgb::BLACK),
             ],
             zones: vec![
@@ -55,7 +55,7 @@ fn sample_controllers() -> Vec<OpenRgbController> {
                 },
             ],
             leds: vec!["LED 1".into(), "LED 2".into()],
-            colors: vec![Rgb::NICK_PURPLE, Rgb::NICK_PURPLE],
+            colors: vec![Rgb::DEFAULT_PURPLE, Rgb::DEFAULT_PURPLE],
         },
         OpenRgbController {
             index: 1,
@@ -179,7 +179,7 @@ fn client_discovers_controllers_against_mock_server() {
 #[test]
 fn backend_skips_g512_and_applies_static_color() {
     let (port, recorded) = spawn_mock(sample_controllers());
-    let mut backend = OpenRgbBackend::new("127.0.0.1", port, OwnershipTable::nick_defaults());
+    let mut backend = OpenRgbBackend::new("127.0.0.1", port, OwnershipTable::hardware_defaults());
     let devices = backend.discover().unwrap();
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].name, "ASUS ROG MAXIMUS Z790 DARK HERO");
@@ -197,11 +197,11 @@ fn backend_skips_g512_and_applies_static_color() {
                 name: "Aura Mainboard".into(),
                 index: Some(0),
                 effect: Effect::Static {
-                    color: Rgb::NICK_PURPLE,
+                    color: Rgb::DEFAULT_PURPLE,
                 },
             }],
             effect: Some(Effect::Static {
-                color: Rgb::NICK_PURPLE,
+                color: Rgb::DEFAULT_PURPLE,
             }),
             lcd: None,
         })
@@ -222,5 +222,5 @@ fn parse_encoded_v5_controller() {
     let parsed = rgb_openrgb::parse_controller_data(0, &payload, 5).unwrap();
     assert_eq!(parsed.name, controller.name);
     assert_eq!(parsed.modes.len(), 3);
-    assert_eq!(parsed.colors[0], Rgb::NICK_PURPLE);
+    assert_eq!(parsed.colors[0], Rgb::DEFAULT_PURPLE);
 }

@@ -1,6 +1,6 @@
 # rgb-master (`njm-linuxrgb-unify`)
 
-Unified Linux RGB lighting and Lian Li Galahad II LCD control for Nick McCarthy's desktop.
+Unified Linux RGB lighting and Lian Li Galahad II LCD control for ASUS Aura, ENE DRAM, Razer Goliathus, Logitech G512/G513, and Lian Li Galahad II LCD hardware.
 
 Phase 1 provides a Rust workspace, a single-owner lighting engine, OpenRGB / Lian Li / G512 backends, a system daemon, a CLI, profile importers, and systemd/udev deploy assets.
 
@@ -56,14 +56,14 @@ cargo run -p rgb-daemon -- --config deploy/config.toml --profile-dir profiles --
 
 # Terminal 2
 cargo run -p rgb-cli -- --socket /tmp/rgb-master.sock status
-cargo run -p rgb-cli -- --socket /tmp/rgb-master.sock apply nick-default
+cargo run -p rgb-cli -- --socket /tmp/rgb-master.sock apply default
 ```
 
 CLI commands: `status`, `devices`, `apply <profile>`, `set-color <device> <#RRGGBB>`, `import-lianli`, `import-openrgb`, `reload`.
 
 ## Profiles
 
-Ready-to-edit example: [`profiles/nick-default.toml`](profiles/nick-default.toml)
+Ready-to-edit example: [`profiles/default.toml`](profiles/default.toml)
 
 Import helpers:
 
@@ -90,7 +90,7 @@ Deployed assets:
 
 Uninstall with `sudo ./deploy/uninstall.sh`. Profiles are preserved.
 
-OpenRGB is launched from the real AppImage path in `config.toml` (`--server --server-port 6742`). Temporary `/tmp/.mount_OpenRG*` paths are rejected.
+OpenRGB is launched headless (`--server --server-port 6742`) from an auto-discovered binary or AppImage. Discovery checks `PATH`, standard system locations, then `OpenRGB*.AppImage` under `$HOME/Applications`, `/opt`, and `/home/*/Applications` when the daemon runs as root. Override with `openrgb_bin`, `openrgb_appimage`, or `RGB_MASTER_OPENRGB_BIN`. Temporary `/tmp/.mount_OpenRG*` paths are rejected.
 
 ## Tests
 
@@ -101,3 +101,4 @@ Workspace tests cover:
 - G512 HID report encoding for Static, Off, Breathing, Cycle, and per-key Direct
 - Profile TOML/JSON round-trip and Lian Li `config.json` import
 - Engine single-owner dispatch and partial-failure resilience
+- OpenRGB auto-discovery precedence, AppImage selection, and `/tmp/.mount_OpenRG*` rejection
