@@ -6,7 +6,7 @@ openrgb_host = "127.0.0.1"
 openrgb_port = 6742
 manage_openrgb = true
 # Real AppImage path. Do not point this at a /tmp/.mount_OpenRG* leftover.
-openrgb_appimage = "/home/nick/Applications/OpenRGB_1.0rc2_x86_64_0fca93e.AppImage"
+openrgb_appimage = "/home/jedicraft/Applications/OpenRGB_1.0rc2_x86_64_0fca93e.AppImage"
 lianli_socket = "/run/lianli/lianli-daemon.sock"
 lianli_config = "/var/lib/lianli/config.json"
 lianli_openrgb_fallback = true

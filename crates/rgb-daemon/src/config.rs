@@ -46,7 +46,7 @@ fn default_openrgb_port() -> u16 {
     6742
 }
 fn default_openrgb_appimage() -> PathBuf {
-    PathBuf::from("/home/nick/Applications/OpenRGB_1.0rc2_x86_64_0fca93e.AppImage")
+    PathBuf::from("/home/jedicraft/Applications/OpenRGB_1.0rc2_x86_64_0fca93e.AppImage")
 }
 fn default_lianli_socket() -> PathBuf {
     PathBuf::from("/run/lianli/lianli-daemon.sock")
