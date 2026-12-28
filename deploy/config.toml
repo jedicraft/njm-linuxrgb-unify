@@ -1,0 +1,18 @@
+# rgb-masterd portable defaults. OpenRGB is auto-discovered when unset.
+socket_path = "/run/rgb-master/rgb-master.sock"
+profile_dir = "/etc/rgb-master/profiles"
+default_profile = "default"
+openrgb_host = "127.0.0.1"
+openrgb_port = 6742
+manage_openrgb = true
+# Optional explicit OpenRGB binary or AppImage. Leave unset to auto-discover:
+# PATH, /usr/bin/openrgb, /usr/local/bin/openrgb, /opt/openrgb/openrgb,
+# then OpenRGB*.AppImage under $HOME/Applications, /opt, and /home/*/Applications.
+# RGB_MASTER_OPENRGB_BIN overrides these values when set.
+# openrgb_bin = "/usr/bin/openrgb"
+# openrgb_appimage = "/opt/OpenRGB.AppImage"
+lianli_socket = "/run/lianli/lianli-daemon.sock"
+lianli_config = "/var/lib/lianli/config.json"
+lianli_openrgb_fallback = true
+lianli_openrgb_port = 6743
+startup_retry_secs = 60

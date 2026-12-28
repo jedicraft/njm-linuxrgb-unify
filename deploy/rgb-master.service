@@ -1,0 +1,18 @@
+[Unit]
+Description=rgb-master unified RGB and Galahad II LCD daemon
+After=lianli-daemon-system.service
+Wants=lianli-daemon-system.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/rgb-masterd --config /etc/rgb-master/config.toml
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=rgb-master
+RuntimeDirectoryMode=0755
+# Root is required for hidraw/I2C and the system lianli-daemon socket.
+User=root
+Group=root
+
+[Install]
+WantedBy=multi-user.target

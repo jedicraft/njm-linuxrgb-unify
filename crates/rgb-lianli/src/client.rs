@@ -1,0 +1,134 @@
+use crate::error::{LianLiError, Result};
+use crate::protocol::{
+    DaemonInfo, IpcRequest, IpcResponse, LcdConfig, RgbEffect, WriteGuard, DEFAULT_SYSTEM_SOCKET,
+};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Native Unix-socket JSON IPC client for lianli-daemon.
+pub struct LianLiClient {
+    socket_path: PathBuf,
+    info: Option<DaemonInfo>,
+}
+
+impl LianLiClient {
+    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+            info: None,
+        }
+    }
+
+    pub fn system_default() -> Self {
+        Self::new(DEFAULT_SYSTEM_SOCKET)
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub fn ping(&mut self) -> Result<()> {
+        match self.call(IpcRequest::Ping)? {
+            IpcResponse::Ok { .. } => Ok(()),
+            IpcResponse::Error { message } => Err(LianLiError::Daemon(message)),
+        }
+    }
+
+    pub fn daemon_info(&mut self) -> Result<DaemonInfo> {
+        match self.call(IpcRequest::GetDaemonInfo)? {
+            IpcResponse::Ok { data } => {
+                let info: DaemonInfo = serde_json::from_value(data)?;
+                self.info = Some(info.clone());
+                Ok(info)
+            }
+            IpcResponse::Error { message } => Err(LianLiError::Daemon(message)),
+        }
+    }
+
+    pub fn list_devices(&mut self) -> Result<Vec<crate::protocol::DeviceInfo>> {
+        match self.call(IpcRequest::ListDevices)? {
+            IpcResponse::Ok { data } => Ok(serde_json::from_value(data)?),
+            IpcResponse::Error { message } => Err(LianLiError::Daemon(message)),
+        }
+    }
+
+    pub fn get_config(&mut self) -> Result<serde_json::Value> {
+        match self.call(IpcRequest::GetConfig)? {
+            IpcResponse::Ok { data } => Ok(data),
+            IpcResponse::Error { message } => Err(LianLiError::Daemon(message)),
+        }
+    }
+
+    pub fn set_rgb_effect(&mut self, device_id: &str, zone: u8, effect: RgbEffect) -> Result<()> {
+        self.guarded(IpcRequest::SetRgbEffect {
+            device_id: device_id.to_string(),
+            zone,
+            effect,
+        })
+    }
+
+    pub fn set_rgb_direct(
+        &mut self,
+        device_id: &str,
+        zone: u8,
+        colors: Vec<[u8; 3]>,
+    ) -> Result<()> {
+        self.guarded(IpcRequest::SetRgbDirect {
+            device_id: device_id.to_string(),
+            zone,
+            colors,
+        })
+    }
+
+    pub fn set_lcd_media(&mut self, device_id: &str, config: LcdConfig) -> Result<()> {
+        self.guarded(IpcRequest::SetLcdMedia {
+            device_id: device_id.to_string(),
+            config: BoxConfig(config).0,
+        })
+    }
+
+    pub fn set_lcd_brightness(&mut self, device_id: &str, brightness: u8) -> Result<()> {
+        self.guarded(IpcRequest::SetLcdBrightness {
+            device_id: device_id.to_string(),
+            brightness,
+            request_id: None,
+        })
+    }
+
+    fn guarded(&mut self, request: IpcRequest) -> Result<()> {
+        let info = match &self.info {
+            Some(info) => info.clone(),
+            None => self.daemon_info()?,
+        };
+        let guard: WriteGuard = info.write_guard();
+        match self.call(IpcRequest::Guarded {
+            guard,
+            request: Box::new(request),
+        })? {
+            IpcResponse::Ok { .. } => Ok(()),
+            IpcResponse::Error { message } => Err(LianLiError::Daemon(message)),
+        }
+    }
+
+    fn call(&mut self, request: IpcRequest) -> Result<IpcResponse> {
+        let mut stream = UnixStream::connect(&self.socket_path)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut line = serde_json::to_string(&request)?;
+        line.push('\n');
+        stream.write_all(line.as_bytes())?;
+        stream.flush()?;
+        let mut reader = BufReader::new(stream);
+        let mut response = String::new();
+        reader.read_line(&mut response)?;
+        if response.trim().is_empty() {
+            return Err(LianLiError::msg("empty IPC response"));
+        }
+        Ok(serde_json::from_str(response.trim())?)
+    }
+}
+
+// Helper to keep SetLcdMedia field named `config` without clippy noise.
+struct BoxConfig(LcdConfig);

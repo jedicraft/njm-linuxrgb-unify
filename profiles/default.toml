@@ -1,0 +1,151 @@
+name = "default"
+description = "Default purple static lighting plus Galahad II LCD settings"
+
+[devices.z790]
+id = "usb:0b05:18f3"
+name = "ASUS ROG MAXIMUS Z790 DARK HERO"
+backend = "open-rgb"
+
+[devices.z790.match_by]
+name = "MAXIMUS Z790"
+vid = "0b05"
+pid = "18f3"
+
+[devices.z790.effect]
+type = "static"
+color = { r = 90, g = 35, b = 120 }
+
+[[devices.z790.zones]]
+name = "Aura Mainboard"
+index = 0
+effect = { type = "static", color = { r = 90, g = 35, b = 120 } }
+
+[[devices.z790.zones]]
+name = "Aura Addressable 1"
+index = 1
+effect = { type = "static", color = { r = 90, g = 35, b = 120 } }
+
+[[devices.z790.zones]]
+name = "Aura Addressable 2"
+index = 2
+effect = { type = "static", color = { r = 90, g = 35, b = 120 } }
+
+[[devices.z790.zones]]
+name = "Aura Addressable 3"
+index = 3
+effect = { type = "static", color = { r = 90, g = 35, b = 120 } }
+
+[[devices.z790.zones]]
+name = "Aura Addressable 4"
+index = 4
+effect = { type = "static", color = { r = 90, g = 35, b = 120 } }
+
+[devices.dram-70]
+id = "i2c:i2c-3:70"
+name = "ENE DRAM 0x70"
+backend = "open-rgb"
+
+[devices.dram-70.match_by]
+location = "I2C: /dev/i2c-3, address 0x70"
+
+[devices.dram-70.effect]
+type = "static"
+color = { r = 90, g = 35, b = 120 }
+
+[devices.dram-71]
+id = "i2c:i2c-3:71"
+name = "ENE DRAM 0x71"
+backend = "open-rgb"
+
+[devices.dram-71.match_by]
+location = "I2C: /dev/i2c-3, address 0x71"
+
+[devices.dram-71.effect]
+type = "static"
+color = { r = 90, g = 35, b = 120 }
+
+[devices.dram-72]
+id = "i2c:i2c-3:72"
+name = "ENE DRAM 0x72"
+backend = "open-rgb"
+
+[devices.dram-72.match_by]
+location = "I2C: /dev/i2c-3, address 0x72"
+
+[devices.dram-72.effect]
+type = "static"
+color = { r = 90, g = 35, b = 120 }
+
+[devices.dram-73]
+id = "i2c:i2c-3:73"
+name = "ENE DRAM 0x73"
+backend = "open-rgb"
+
+[devices.dram-73.match_by]
+location = "I2C: /dev/i2c-3, address 0x73"
+
+[devices.dram-73.effect]
+type = "static"
+color = { r = 90, g = 35, b = 120 }
+
+[devices.goliathus]
+id = "usb:1532:0c02"
+name = "Razer Goliathus Extended Chroma"
+backend = "open-rgb"
+
+[devices.goliathus.match_by]
+name = "Goliathus"
+vid = "1532"
+pid = "0c02"
+
+[devices.goliathus.effect]
+type = "static"
+color = { r = 90, g = 35, b = 120 }
+
+[[devices.goliathus.zones]]
+name = "LED Strip"
+index = 0
+effect = { type = "static", color = { r = 90, g = 35, b = 120 } }
+
+[devices.g512]
+id = "usb:046d:c33c"
+name = "Logitech G512 RGB"
+backend = "g512"
+
+[devices.g512.match_by]
+name = "G513 RGB MECHANICAL GAMING KEYBOARD"
+vid = "046d"
+pid = "c33c"
+
+[devices.g512.effect]
+type = "static"
+color = { r = 90, g = 35, b = 120 }
+
+[devices.galahad]
+id = "usb:0416:7395"
+name = "Lian Li Galahad II LCD"
+backend = "lian-li"
+
+[devices.galahad.match_by]
+vid = "0416"
+pid = "7395"
+
+[[devices.galahad.zones]]
+name = "Pump block"
+index = 0
+effect = { type = "static", color = { r = 90, g = 35, b = 120 } }
+
+[[devices.galahad.zones]]
+name = "Cooler fans"
+index = 1
+effect = { type = "static", color = { r = 90, g = 35, b = 120 } }
+
+[devices.galahad.lcd]
+brightness = 80
+media_type = "video"
+# Optional: set this to a local video/GIF/image. Leave unset to keep the
+# current lianli-daemon LCD media and only apply brightness/overlay.
+# media_path = "/var/lib/lianli/media/example.mp4"
+fps = 30.0
+overlay_color = { r = 90, g = 35, b = 120 }
+orientation = 0.0

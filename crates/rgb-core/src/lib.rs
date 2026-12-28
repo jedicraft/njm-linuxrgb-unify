@@ -1,0 +1,27 @@
+//! Unified Linux RGB domain model, profile store, ownership table, and engine.
+
+pub mod backend;
+pub mod color;
+pub mod device;
+pub mod effect;
+pub mod engine;
+pub mod error;
+pub mod import_lianli;
+pub mod import_openrgb;
+pub mod ipc;
+pub mod ownership;
+pub mod profile;
+pub mod store;
+
+pub use backend::{LcdControl, LightingBackend};
+pub use color::Rgb;
+pub use device::{BackendKind, DeviceId, DeviceMatch, DiscoveredDevice, ZoneInfo};
+pub use effect::{DeviceSetting, Effect, LcdSetting, ZoneSetting};
+pub use engine::{ApplyReport, DeviceApplyResult, Engine};
+pub use error::{CoreError, Result};
+pub use ipc::{DaemonRequest, DaemonResponse, DaemonStatus, DEFAULT_SOCKET_PATH};
+pub use ownership::OwnershipTable;
+pub use profile::Profile;
+pub use store::{load_profile_file, save_profile_file, ProfileStore};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

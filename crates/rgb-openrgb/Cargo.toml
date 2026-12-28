@@ -1,0 +1,16 @@
+[package]
+name = "rgb-openrgb"
+description = "OpenRGB SDK TCP client (protocol v5) implementing LightingBackend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+rgb-core = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

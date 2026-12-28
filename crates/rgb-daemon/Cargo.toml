@@ -1,0 +1,33 @@
+[package]
+name = "rgb-daemon"
+description = "rgb-masterd system daemon hosting the unified lighting engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "rgb_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rgb-masterd"
+path = "src/main.rs"
+
+[dependencies]
+rgb-core = { workspace = true }
+rgb-openrgb = { workspace = true }
+rgb-lianli = { workspace = true }
+rgb-g512 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
