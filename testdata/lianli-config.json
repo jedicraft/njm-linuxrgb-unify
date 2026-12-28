@@ -1,0 +1,45 @@
+{
+  "turn_off_lcds_on_shutdown": true,
+  "default_fps": 30.0,
+  "lcds": [
+    {
+      "serial": "hid:0416:7395:1-10.1",
+      "type": "video",
+      "path": "/var/lib/lianli/media/loop.mp4",
+      "fps": 30.0,
+      "brightness": 80,
+      "orientation": 0.0,
+      "rgb": [90, 35, 120]
+    }
+  ],
+  "rgb": {
+    "enabled": true,
+    "openrgb_server": false,
+    "openrgb_port": 6743,
+    "devices": [
+      {
+        "device_id": "hid:0416:7395:1-10.1",
+        "zones": [
+          {
+            "zone_index": 0,
+            "effect": {
+              "mode": "Static",
+              "colors": [[90, 35, 120]],
+              "speed": 2,
+              "brightness": 4
+            }
+          },
+          {
+            "zone_index": 1,
+            "effect": {
+              "mode": "Static",
+              "colors": [[90, 35, 120]],
+              "speed": 2,
+              "brightness": 4
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

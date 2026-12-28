@@ -1,0 +1,21 @@
+[package]
+name = "rgb-cli"
+description = "rgb-master CLI client for the rgb-masterd Unix socket"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "rgb-master"
+path = "src/main.rs"
+
+[dependencies]
+rgb-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+

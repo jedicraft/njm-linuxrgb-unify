@@ -1,0 +1,11 @@
+[Unit]
+Description=Re-apply rgb-master profile after suspend or hibernate
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target rgb-master.service
+Wants=rgb-master.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/rgb-master reload
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

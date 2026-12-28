@@ -1,0 +1,16 @@
+[package]
+name = "rgb-g512"
+description = "Direct Logitech G512/G513 HID lighting backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+rgb-core = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
