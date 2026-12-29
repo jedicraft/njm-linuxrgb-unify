@@ -364,6 +364,7 @@ dependencies = [
 name = "rgb-g512"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rgb-core",
  "tempfile",
  "thiserror",
@@ -375,7 +376,6 @@ name = "rgb-lianli"
 version = "0.1.0"
 dependencies = [
  "rgb-core",
- "rgb-openrgb",
  "serde",
  "serde_json",
  "tempfile",

@@ -5,7 +5,7 @@ use crate::protocol::{
     NativeEffect,
 };
 use crate::transport::{find_keyboards, HidTransport, HidrawTransport};
-use rgb_core::backend::LightingBackend;
+use rgb_core::backend::{BackendAvailability, LightingBackend};
 use rgb_core::color::Rgb;
 use rgb_core::device::{BackendKind, DeviceId, DiscoveredDevice, ZoneInfo};
 use rgb_core::effect::{DeviceSetting, Effect};
@@ -23,7 +23,7 @@ impl G512Backend<HidrawTransport> {
         let first = keyboards
             .into_iter()
             .next()
-            .ok_or_else(|| G512Error::msg("Logitech G512/G513 not found"))?;
+            .ok_or_else(|| G512Error::msg("Logitech G512/G513 vendor LED interface not found"))?;
         Ok(Self {
             transport: HidrawTransport::open(&first.hidraw)?,
             serial: first.serial,
@@ -95,7 +95,7 @@ impl<T: HidTransport> G512Backend<T> {
             color,
             period_ms,
         ))?;
-        Ok(())
+        self.commit()
     }
 
     fn apply_direct_fill(&mut self, color: Rgb) -> Result<()> {
@@ -157,12 +157,8 @@ impl<T: HidTransport> LightingBackend for G512Backend<T> {
                     name: "Indicators".into(),
                     led_count: 5,
                 },
-                ZoneInfo {
-                    name: "Media".into(),
-                    led_count: 5,
-                },
             ],
-            led_count: 121,
+            led_count: 116,
         }])
     }
 
@@ -177,20 +173,38 @@ impl<T: HidTransport> LightingBackend for G512Backend<T> {
         self.apply_effect(&setting.fallback_effect())
     }
 
-    fn is_available(&mut self) -> bool {
-        true
+    fn availability(&mut self) -> BackendAvailability {
+        BackendAvailability::up()
     }
 }
 
-/// Hardware-backed backend that no-ops discovery when the keyboard is absent.
+/// Hardware-backed backend that re-probes when the keyboard is absent or a
+/// previous hidraw handle went stale after unplug.
 pub struct OptionalG512Backend {
     inner: Option<G512Backend<HidrawTransport>>,
+    last_error: Option<String>,
 }
 
 impl OptionalG512Backend {
     pub fn probe() -> Self {
-        Self {
-            inner: G512Backend::open_hardware().ok(),
+        let mut backend = Self {
+            inner: None,
+            last_error: None,
+        };
+        backend.reconnect();
+        backend
+    }
+
+    fn reconnect(&mut self) {
+        match G512Backend::open_hardware() {
+            Ok(inner) => {
+                self.inner = Some(inner);
+                self.last_error = None;
+            }
+            Err(err) => {
+                self.inner = None;
+                self.last_error = Some(err.to_string());
+            }
         }
     }
 }
@@ -201,6 +215,9 @@ impl LightingBackend for OptionalG512Backend {
     }
 
     fn discover(&mut self) -> Result<Vec<DiscoveredDevice>> {
+        if self.inner.is_none() {
+            self.reconnect();
+        }
         match self.inner.as_mut() {
             Some(inner) => inner.discover(),
             None => Ok(Vec::new()),
@@ -209,18 +226,38 @@ impl LightingBackend for OptionalG512Backend {
 
     fn apply_device(&mut self, setting: &DeviceSetting) -> Result<()> {
         if self.inner.is_none() {
-            self.inner = G512Backend::open_hardware().ok();
+            self.reconnect();
         }
+        let first = match self.inner.as_mut() {
+            Some(inner) => inner.apply_device(setting),
+            None => Err(CoreError::msg(
+                self.last_error
+                    .clone()
+                    .unwrap_or_else(|| "Logitech G512/G513 is not connected".into()),
+            )),
+        };
+        if first.is_ok() {
+            return first;
+        }
+        self.reconnect();
         match self.inner.as_mut() {
             Some(inner) => inner.apply_device(setting),
-            None => Err(CoreError::msg("Logitech G512/G513 is not connected")),
+            None => first,
         }
     }
 
-    fn is_available(&mut self) -> bool {
+    fn availability(&mut self) -> BackendAvailability {
         if self.inner.is_none() {
-            self.inner = G512Backend::open_hardware().ok();
+            self.reconnect();
         }
-        self.inner.is_some()
+        if self.inner.is_some() {
+            BackendAvailability::up()
+        } else {
+            BackendAvailability::down(
+                self.last_error
+                    .clone()
+                    .unwrap_or_else(|| "Logitech G512/G513 is not connected".into()),
+            )
+        }
     }
 }

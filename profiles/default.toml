@@ -1,5 +1,5 @@
 name = "default"
-description = "Default purple static lighting plus Galahad II LCD settings"
+description = "Default purple static lighting. LCD media and brightness are left unchanged."
 
 [devices.z790]
 id = "usb:0b05:18f3"
@@ -41,48 +41,52 @@ index = 4
 effect = { type = "static", color = { r = 90, g = 35, b = 120 } }
 
 [devices.dram-70]
-id = "i2c:i2c-3:70"
+id = "ene-dram-70"
 name = "ENE DRAM 0x70"
 backend = "open-rgb"
 
 [devices.dram-70.match_by]
-location = "I2C: /dev/i2c-3, address 0x70"
+name = "ENE DRAM"
+i2c_address = "0x70"
 
 [devices.dram-70.effect]
 type = "static"
 color = { r = 90, g = 35, b = 120 }
 
 [devices.dram-71]
-id = "i2c:i2c-3:71"
+id = "ene-dram-71"
 name = "ENE DRAM 0x71"
 backend = "open-rgb"
 
 [devices.dram-71.match_by]
-location = "I2C: /dev/i2c-3, address 0x71"
+name = "ENE DRAM"
+i2c_address = "0x71"
 
 [devices.dram-71.effect]
 type = "static"
 color = { r = 90, g = 35, b = 120 }
 
 [devices.dram-72]
-id = "i2c:i2c-3:72"
+id = "ene-dram-72"
 name = "ENE DRAM 0x72"
 backend = "open-rgb"
 
 [devices.dram-72.match_by]
-location = "I2C: /dev/i2c-3, address 0x72"
+name = "ENE DRAM"
+i2c_address = "0x72"
 
 [devices.dram-72.effect]
 type = "static"
 color = { r = 90, g = 35, b = 120 }
 
 [devices.dram-73]
-id = "i2c:i2c-3:73"
+id = "ene-dram-73"
 name = "ENE DRAM 0x73"
 backend = "open-rgb"
 
 [devices.dram-73.match_by]
-location = "I2C: /dev/i2c-3, address 0x73"
+name = "ENE DRAM"
+i2c_address = "0x73"
 
 [devices.dram-73.effect]
 type = "static"
@@ -131,21 +135,11 @@ vid = "0416"
 pid = "7395"
 
 [[devices.galahad.zones]]
-name = "Pump block"
+name = "Pump Head"
 index = 0
 effect = { type = "static", color = { r = 90, g = 35, b = 120 } }
 
 [[devices.galahad.zones]]
-name = "Cooler fans"
+name = "Fans"
 index = 1
 effect = { type = "static", color = { r = 90, g = 35, b = 120 } }
-
-[devices.galahad.lcd]
-brightness = 80
-media_type = "video"
-# Optional: set this to a local video/GIF/image. Leave unset to keep the
-# current lianli-daemon LCD media and only apply brightness/overlay.
-# media_path = "/var/lib/lianli/media/example.mp4"
-fps = 30.0
-overlay_color = { r = 90, g = 35, b = 120 }
-orientation = 0.0

@@ -1,6 +1,8 @@
 use clap::{Parser, Subcommand};
 use rgb_core::ipc::{DaemonRequest, DaemonResponse, DEFAULT_SOCKET_PATH};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -10,11 +12,11 @@ struct Args {
     #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
     socket: PathBuf,
     #[command(subcommand)]
-    command: Command,
+    command: CommandKind,
 }
 
 #[derive(Subcommand, Debug)]
-enum Command {
+enum CommandKind {
     Status,
     Devices,
     Apply {
@@ -40,16 +42,54 @@ enum Command {
     },
     Reload,
     Hotplug,
+    /// Unprivileged lighting smoke test. Does not install anything and does
+    /// not apply the default profile. LCD media and brightness stay untouched.
+    Smoke {
+        /// Color shown briefly on each discovered device.
+        #[arg(long, default_value = "#FF00AA")]
+        color: String,
+        /// Color restored on the G512/G513 after the test. The keyboard cannot
+        /// report its previous per-key colors.
+        #[arg(long, default_value = "#FFFFFF")]
+        restore_g512: String,
+        /// How long the test color stays visible, in milliseconds.
+        #[arg(long, default_value_t = 1500)]
+        hold_ms: u64,
+        /// Profile directory used when this command starts a temporary daemon.
+        #[arg(long, default_value = "profiles")]
+        profile_dir: PathBuf,
+        /// Daemon config used when this command starts a temporary daemon.
+        #[arg(long, default_value = "deploy/config.toml")]
+        config: PathBuf,
+    },
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    if let CommandKind::Smoke {
+        color,
+        restore_g512,
+        hold_ms,
+        profile_dir,
+        config,
+    } = args.command
+    {
+        return run_smoke(
+            args.socket,
+            color,
+            restore_g512,
+            hold_ms,
+            profile_dir,
+            config,
+        )
+        .await;
+    }
     let request = match args.command {
-        Command::Status => DaemonRequest::Status,
-        Command::Devices => DaemonRequest::Devices,
-        Command::Apply { profile } => DaemonRequest::Apply { profile },
-        Command::SetColor {
+        CommandKind::Status => DaemonRequest::Status,
+        CommandKind::Devices => DaemonRequest::Devices,
+        CommandKind::Apply { profile } => DaemonRequest::Apply { profile },
+        CommandKind::SetColor {
             device,
             color,
             zone,
@@ -58,10 +98,13 @@ async fn main() -> anyhow::Result<()> {
             color,
             zone,
         },
-        Command::ImportLianli { path, save_as } => DaemonRequest::ImportLianLi { path, save_as },
-        Command::ImportOpenrgb { path, save_as } => DaemonRequest::ImportOpenRgb { path, save_as },
-        Command::Reload => DaemonRequest::Reload,
-        Command::Hotplug => DaemonRequest::Hotplug,
+        CommandKind::ImportLianli { path, save_as } => DaemonRequest::ImportLianLi { path, save_as },
+        CommandKind::ImportOpenrgb { path, save_as } => {
+            DaemonRequest::ImportOpenRgb { path, save_as }
+        }
+        CommandKind::Reload => DaemonRequest::Reload,
+        CommandKind::Hotplug => DaemonRequest::Hotplug,
+        CommandKind::Smoke { .. } => unreachable!(),
     };
     let response = send(&args.socket, &request).await?;
     match response {
@@ -73,6 +116,186 @@ async fn main() -> anyhow::Result<()> {
             eprintln!("error: {message}");
             std::process::exit(1);
         }
+    }
+}
+
+async fn run_smoke(
+    socket: PathBuf,
+    color: String,
+    restore_g512: String,
+    hold_ms: u64,
+    profile_dir: PathBuf,
+    config: PathBuf,
+) -> anyhow::Result<()> {
+    let mut child = None;
+    if UnixStream::connect(&socket).await.is_err() {
+        let daemon = find_daemon_binary()?;
+        let spawned = Command::new(&daemon)
+            .arg("--config")
+            .arg(&config)
+            .arg("--profile-dir")
+            .arg(&profile_dir)
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--no-apply")
+            .arg("--no-openrgb-launch")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        child = Some(spawned);
+        wait_for_socket(&socket).await?;
+    }
+
+    let status = expect_ok(send(&socket, &DaemonRequest::Status).await?)?;
+    println!("status:");
+    println!("{}", serde_json::to_string_pretty(&status)?);
+
+    let devices = expect_ok(send(&socket, &DaemonRequest::Devices).await?)?;
+    println!("devices:");
+    println!("{}", serde_json::to_string_pretty(&devices)?);
+
+    let snapshot = expect_ok(send(&socket, &DaemonRequest::Snapshot).await?)?;
+    let device_list = devices.as_array().cloned().unwrap_or_default();
+    if device_list.is_empty() {
+        println!("no devices discovered; nothing to light");
+    }
+    for device in &device_list {
+        let id = device
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let name = device
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(id);
+        let backend = device
+            .get("backend")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?");
+        println!("lighting {backend} {name} ({id}) -> {color}");
+        match send(
+            &socket,
+            &DaemonRequest::SetColor {
+                device: id.to_string(),
+                color: color.clone(),
+                zone: None,
+            },
+        )
+        .await?
+        {
+            DaemonResponse::Ok { data } => {
+                if data.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                    println!(
+                        "  failed: {}",
+                        data.get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown error")
+                    );
+                } else {
+                    println!("  ok");
+                }
+            }
+            DaemonResponse::Error { message } => println!("  failed: {message}"),
+        }
+    }
+
+    tokio::time::sleep(Duration::from_millis(hold_ms)).await;
+
+    println!("restoring captured lighting where the hardware can report it");
+    match send(
+        &socket,
+        &DaemonRequest::Restore {
+            snapshot: snapshot.clone(),
+        },
+    )
+    .await?
+    {
+        DaemonResponse::Ok { data } => println!("{}", serde_json::to_string_pretty(&data)?),
+        DaemonResponse::Error { message } => println!("restore failed: {message}"),
+    }
+
+    let has_g512 = device_list.iter().any(|device| {
+        device
+            .get("backend")
+            .and_then(|v| v.as_str())
+            .map(|b| b == "g512")
+            .unwrap_or(false)
+    });
+    if has_g512 {
+        println!(
+            "G512/G513 cannot report previous colors; applying restore color {restore_g512}"
+        );
+        if let Some(device) = device_list.iter().find(|device| {
+            device
+                .get("backend")
+                .and_then(|v| v.as_str())
+                .map(|b| b == "g512")
+                .unwrap_or(false)
+        }) {
+            let id = device.get("id").and_then(|v| v.as_str()).unwrap_or("g512");
+            let _ = send(
+                &socket,
+                &DaemonRequest::SetColor {
+                    device: id.to_string(),
+                    color: restore_g512.clone(),
+                    zone: None,
+                },
+            )
+            .await?;
+        }
+    } else {
+        println!("G512/G513 was not discovered; no keyboard restore was applied");
+    }
+    println!("LCD media and brightness were left unchanged");
+    if let Some(note) = snapshot.get("g512_restore").and_then(|v| v.as_str()) {
+        println!("{note}");
+    }
+
+    if let Some(mut child) = child {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&socket);
+    }
+    Ok(())
+}
+
+fn find_daemon_binary() -> anyhow::Result<PathBuf> {
+    if let Ok(path) = std::env::var("RGB_MASTERD") {
+        return Ok(PathBuf::from(path));
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("rgb-masterd"));
+        }
+    }
+    candidates.push(PathBuf::from("target/debug/rgb-masterd"));
+    candidates.push(PathBuf::from("target/release/rgb-masterd"));
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!(
+        "rgb-masterd was not found next to rgb-master or under target/debug. Build with `cargo build --workspace` first."
+    )
+}
+
+async fn wait_for_socket(socket: &PathBuf) -> anyhow::Result<()> {
+    for _ in 0..50 {
+        if UnixStream::connect(socket).await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    anyhow::bail!("timed out waiting for {}", socket.display())
+}
+
+fn expect_ok(response: DaemonResponse) -> anyhow::Result<serde_json::Value> {
+    match response {
+        DaemonResponse::Ok { data } => Ok(data),
+        DaemonResponse::Error { message } => anyhow::bail!("{message}"),
     }
 }
 

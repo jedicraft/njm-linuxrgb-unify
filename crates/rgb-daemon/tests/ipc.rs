@@ -15,6 +15,9 @@ fn daemon_request_json_round_trip() {
 
     let status: DaemonRequest = serde_json::from_str(r#"{"method":"status"}"#).unwrap();
     assert!(matches!(status, DaemonRequest::Status));
+
+    let snapshot: DaemonRequest = serde_json::from_str(r#"{"method":"snapshot"}"#).unwrap();
+    assert!(matches!(snapshot, DaemonRequest::Snapshot));
 }
 
 #[test]

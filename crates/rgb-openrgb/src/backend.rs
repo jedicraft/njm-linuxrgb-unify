@@ -1,7 +1,7 @@
 use crate::client::OpenRgbClient;
 use crate::error::OpenRgbError;
 use crate::protocol::OpenRgbController;
-use rgb_core::backend::LightingBackend;
+use rgb_core::backend::{BackendAvailability, LightingBackend};
 use rgb_core::color::Rgb;
 use rgb_core::device::{BackendKind, DeviceId, DeviceMatch, DiscoveredDevice, ZoneInfo};
 use rgb_core::effect::{DeviceSetting, Effect};
@@ -45,15 +45,23 @@ impl OpenRgbBackend {
     }
 
     fn refresh(&mut self) -> Result<()> {
-        let controllers = {
-            let client = self.connect()?;
-            client.list_controllers().map_err(map_err)?
+        let controllers = match self.list_controllers_once() {
+            Ok(controllers) => controllers,
+            Err(_) => {
+                self.client = None;
+                self.list_controllers_once()?
+            }
         };
         self.cache = controllers
             .into_iter()
             .filter(|c| !self.should_skip(c))
             .collect();
         Ok(())
+    }
+
+    fn list_controllers_once(&mut self) -> Result<Vec<crate::protocol::OpenRgbController>> {
+        let client = self.connect()?;
+        client.list_controllers().map_err(map_err)
     }
 
     fn should_skip(&self, controller: &OpenRgbController) -> bool {
@@ -72,11 +80,15 @@ impl OpenRgbBackend {
                 return true;
             }
             setting.match_by.matches_discovered(&to_discovered(c))
-                || setting
-                    .name
-                    .as_ref()
-                    .map(|n| c.name.eq_ignore_ascii_case(n) || c.name.contains(n))
-                    .unwrap_or(false)
+                || (setting.match_by.name.is_none()
+                    && setting.match_by.serial.is_none()
+                    && setting.match_by.location.is_none()
+                    && setting.match_by.i2c_address.is_none()
+                    && setting
+                        .name
+                        .as_ref()
+                        .map(|n| c.name.eq_ignore_ascii_case(n) || c.name.contains(n))
+                        .unwrap_or(false))
                 || setting
                     .match_by
                     .serial
@@ -108,16 +120,19 @@ impl LightingBackend for OpenRgbBackend {
         apply_to_controller(self, &controller, setting)
     }
 
-    fn is_available(&mut self) -> bool {
+    fn availability(&mut self) -> BackendAvailability {
         match OpenRgbClient::connect(format!("{}:{}", self.host, self.port)) {
             Ok(client) => {
                 self.client = Some(client);
-                true
+                BackendAvailability::up()
             }
             Err(err) => {
                 debug!(error = %err, "OpenRGB SDK not reachable");
                 self.client = None;
-                false
+                BackendAvailability::down(format!(
+                    "OpenRGB SDK is not listening on {}:{} ({err}). OpenRGB 1.0rc2 starts the SDK server only with --server or when the GUI SDK Server is enabled.",
+                    self.host, self.port
+                ))
             }
         }
     }

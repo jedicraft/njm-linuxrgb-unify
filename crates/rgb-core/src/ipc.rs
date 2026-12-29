@@ -40,6 +40,18 @@ pub enum DaemonRequest {
     Reload,
     #[serde(rename = "hotplug")]
     Hotplug,
+    #[serde(rename = "snapshot")]
+    Snapshot,
+    #[serde(rename = "restore")]
+    Restore { snapshot: serde_json::Value },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackendStatus {
+    pub name: String,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +62,8 @@ pub struct DaemonStatus {
     pub lianli_up: bool,
     pub g512_up: bool,
     pub device_count: usize,
+    #[serde(default)]
+    pub backends: Vec<BackendStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

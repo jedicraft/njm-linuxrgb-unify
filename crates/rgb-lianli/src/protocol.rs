@@ -137,10 +137,10 @@ impl RgbEffect {
         }
     }
 
-    pub fn cycle() -> Self {
+    pub fn rainbow() -> Self {
         Self {
-            mode: "ColorCycle".into(),
-            colors: vec![[255, 0, 0]],
+            mode: "Rainbow".into(),
+            colors: vec![],
             speed: 2,
             brightness: 4,
             direction: "Clockwise".into(),
@@ -148,6 +148,33 @@ impl RgbEffect {
             disabled: false,
         }
     }
+
+    /// Kept for callers that still request a cycle; Galahad II Vision firmware
+    /// has no ColorCycle mode, so this maps to Rainbow.
+    pub fn cycle() -> Self {
+        Self::rainbow()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RgbDeviceCapabilities {
+    pub device_id: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub supported_modes: Vec<String>,
+    #[serde(default)]
+    pub supports_direct: bool,
+    #[serde(default)]
+    pub zones: Vec<RgbZoneCaps>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RgbZoneCaps {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub led_count: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

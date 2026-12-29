@@ -215,21 +215,19 @@ pub fn parse_device_block(index: u32, body: &[u8], protocol: u32) -> Result<Open
             let _value = cur.u32()?;
         }
     }
+    // OpenRGB 1.0rc2 protocol 5 serializes colors, then alternate LED names,
+    // then controller flags. See RGBController::GetDeviceDescription.
     let num_colors = cur.u16()?;
     let mut colors = Vec::new();
     for _ in 0..num_colors {
         colors.push(Rgb::from_openrgb_u32(cur.u32()?));
     }
     if protocol >= 5 {
-        if cur.pos + 2 <= cur.data.len() {
-            let num_alt = cur.u16()?;
-            for _ in 0..num_alt {
-                let _ = cur.string()?;
-            }
+        let num_alt = cur.u16()?;
+        for _ in 0..num_alt {
+            let _ = cur.string()?;
         }
-        if cur.pos + 4 <= cur.data.len() {
-            let _flags = cur.u32()?;
-        }
+        let _flags = cur.u32()?;
     }
     Ok(OpenRgbController {
         index,

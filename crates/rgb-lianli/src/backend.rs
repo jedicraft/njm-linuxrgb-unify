@@ -1,34 +1,26 @@
 use crate::client::LianLiClient;
-use crate::protocol::{LcdConfig, RgbEffect, DEFAULT_OPENRGB_PORT};
-use rgb_core::backend::{LcdControl, LightingBackend};
+use crate::protocol::{LcdConfig, RgbDeviceCapabilities, RgbEffect};
+use rgb_core::backend::{BackendAvailability, LcdControl, LightingBackend};
 use rgb_core::color::Rgb;
 use rgb_core::device::{BackendKind, DeviceId, DiscoveredDevice, ZoneInfo};
 use rgb_core::effect::{DeviceSetting, Effect, LcdSetting};
-use rgb_core::ownership::OwnershipTable;
 use rgb_core::{CoreError, Result};
-use rgb_openrgb::OpenRgbBackend;
+use serde_json::{json, Value};
 use std::path::PathBuf;
-use tracing::{info, warn};
+use tracing::warn;
 
-/// Controls Galahad II RGB + LCD through lianli-daemon.
+/// Controls Galahad II RGB + LCD through lianli-daemon native Unix socket IPC.
 ///
-/// Native Unix socket IPC is preferred. If `openrgb_fallback` is enabled and the
-/// native socket is unavailable, RGB is applied through the daemon's optional
-/// OpenRGB SDK server on port 6743. LCD writes always require native IPC.
+/// OpenRGB fallback is intentionally unused: Galahad II Vision firmware does
+/// not expose Direct mode, and a second writer would fight lianli-daemon.
 pub struct LianLiBackend {
     client: LianLiClient,
-    openrgb_fallback: bool,
-    openrgb_port: u16,
-    fallback: Option<OpenRgbBackend>,
 }
 
 impl LianLiBackend {
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             client: LianLiClient::new(socket_path),
-            openrgb_fallback: true,
-            openrgb_port: DEFAULT_OPENRGB_PORT,
-            fallback: None,
         }
     }
 
@@ -36,9 +28,7 @@ impl LianLiBackend {
         Self::new(crate::protocol::DEFAULT_SYSTEM_SOCKET)
     }
 
-    pub fn with_openrgb_fallback(mut self, enabled: bool, port: u16) -> Self {
-        self.openrgb_fallback = enabled;
-        self.openrgb_port = port;
+    pub fn with_openrgb_fallback(self, _enabled: bool, _port: u16) -> Self {
         self
     }
 
@@ -47,78 +37,113 @@ impl LianLiBackend {
     }
 
     fn resolve_device_id(&mut self, setting: &DeviceSetting) -> String {
-        if let Some(serial) = &setting.match_by.serial {
-            return serial.clone();
-        }
         if let Ok(devices) = self.client.list_devices() {
             if let Some(device) = devices.into_iter().find(|device| {
                 device.device_id == setting.id
-                    || device.pid == 0x7395
-                    || device.vid == 0x0416
-                    || device
+                    || setting
+                        .match_by
                         .serial
                         .as_deref()
-                        .map(|serial| serial.contains("0416:7395"))
+                        .map(|serial| device.device_id == serial)
                         .unwrap_or(false)
+                    || device.pid == 0x7395
+                    || device.vid == 0x0416
             }) {
                 return device.device_id;
             }
         }
-        setting.id.clone()
+        setting
+            .match_by
+            .serial
+            .clone()
+            .unwrap_or_else(|| setting.id.clone())
+    }
+
+    fn capabilities_for(&mut self, device_id: &str) -> Option<RgbDeviceCapabilities> {
+        self.client
+            .get_rgb_capabilities()
+            .ok()?
+            .into_iter()
+            .find(|cap| cap.device_id == device_id)
     }
 
     fn apply_native(&mut self, setting: &DeviceSetting) -> Result<()> {
         let device_id = self.resolve_device_id(setting);
+        let caps = self.capabilities_for(&device_id);
         if setting.zones.is_empty() {
             let effect = setting.fallback_effect();
-            self.apply_zone_effect(&device_id, 0, &effect)?;
-            self.apply_zone_effect(&device_id, 1, &effect)?;
+            self.apply_zone_effect(&device_id, 0, &effect, caps.as_ref())?;
+            self.apply_zone_effect(&device_id, 1, &effect, caps.as_ref())?;
         } else {
             for zone in &setting.zones {
                 let index = zone.index.unwrap_or(0);
-                self.apply_zone_effect(&device_id, index, &zone.effect)?;
+                self.apply_zone_effect(&device_id, index, &zone.effect, caps.as_ref())?;
             }
         }
         Ok(())
     }
 
-    fn apply_zone_effect(&mut self, device_id: &str, zone: u8, effect: &Effect) -> Result<()> {
-        match effect {
-            Effect::Direct { fill, colors } => {
-                let fill = fill.unwrap_or(Rgb::DEFAULT_PURPLE);
-                let count = if zone == 1 { 24 } else { 12 };
-                let mut leds = vec![fill.as_array(); count];
-                for (key, color) in colors {
-                    if let Ok(idx) = key.parse::<usize>() {
-                        if idx < leds.len() {
-                            leds[idx] = color.as_array();
-                        }
-                    }
-                }
-                self.client
-                    .set_rgb_direct(device_id, zone, leds)
-                    .map_err(|e| CoreError::msg(e.to_string()))
+    fn apply_zone_effect(
+        &mut self,
+        device_id: &str,
+        zone: u8,
+        effect: &Effect,
+        caps: Option<&RgbDeviceCapabilities>,
+    ) -> Result<()> {
+        if matches!(effect, Effect::Direct { .. }) {
+            if caps.map(|c| c.supports_direct).unwrap_or(false) {
+                return Err(CoreError::msg(
+                    "direct mode was requested but this client maps Galahad lighting through native effects",
+                ));
             }
-            other => {
-                let rgb = map_effect(other);
-                self.client
-                    .set_rgb_effect(device_id, zone, rgb)
-                    .map_err(|e| CoreError::msg(e.to_string()))
-            }
+            let fill = match effect {
+                Effect::Direct { fill, .. } => fill.unwrap_or(Rgb::DEFAULT_PURPLE),
+                _ => Rgb::DEFAULT_PURPLE,
+            };
+            return self.apply_zone_effect(
+                device_id,
+                zone,
+                &Effect::Static { color: fill },
+                caps,
+            );
         }
+        let rgb = map_effect(effect, caps)?;
+        if self.zone_already_matches(device_id, zone, &rgb) {
+            return Ok(());
+        }
+        self.client
+            .set_rgb_effect(device_id, zone, rgb)
+            .map_err(|e| CoreError::msg(e.to_string()))
     }
 
-    fn apply_openrgb_fallback(&mut self, setting: &DeviceSetting) -> Result<()> {
-        if self.fallback.is_none() {
-            let mut ownership = OwnershipTable::new();
-            ownership.assign(DeviceId::new(setting.id.clone()), BackendKind::OpenRgb);
-            self.fallback = Some(OpenRgbBackend::new(
-                "127.0.0.1",
-                self.openrgb_port,
-                ownership,
-            ));
+    fn zone_already_matches(&mut self, device_id: &str, zone: u8, wanted: &RgbEffect) -> bool {
+        let Ok(config) = self.client.get_config() else {
+            return false;
+        };
+        let Some(devices) = config
+            .get("rgb")
+            .and_then(|rgb| rgb.get("devices"))
+            .and_then(|d| d.as_array())
+        else {
+            return false;
+        };
+        for device in devices {
+            if device.get("device_id").and_then(|v| v.as_str()) != Some(device_id) {
+                continue;
+            }
+            let Some(zones) = device.get("zones").and_then(|z| z.as_array()) else {
+                continue;
+            };
+            for entry in zones {
+                if entry.get("zone_index").and_then(|v| v.as_u64()) != Some(u64::from(zone)) {
+                    continue;
+                }
+                if let Some(effect) = entry.get("effect") {
+                    return effect_matches(effect, wanted);
+                }
+            }
         }
-        self.fallback.as_mut().unwrap().apply_device(setting)
+        false
     }
 }
 
@@ -132,28 +157,31 @@ impl LightingBackend for LianLiBackend {
             Ok(devices) => Ok(devices
                 .into_iter()
                 .filter(|d| d.has_rgb || d.has_lcd || d.pid == 0x7395)
-                .map(|d| DiscoveredDevice {
-                    id: DeviceId::new(d.device_id.clone()),
-                    name: if d.name.is_empty() {
-                        "Lian Li Galahad II LCD".into()
-                    } else {
-                        d.name
-                    },
-                    backend: BackendKind::LianLi,
-                    vendor: Some("Lian Li".into()),
-                    serial: d.serial.or(Some(d.device_id)),
-                    location: None,
-                    zones: vec![
+                .map(|d| {
+                    let zones = vec![
                         ZoneInfo {
-                            name: "Pump block".into(),
+                            name: "Pump Head".into(),
                             led_count: 12,
                         },
                         ZoneInfo {
-                            name: "Cooler fans".into(),
+                            name: "Fans".into(),
                             led_count: 24,
                         },
-                    ],
-                    led_count: 36,
+                    ];
+                    DiscoveredDevice {
+                        id: DeviceId::new(d.device_id.clone()),
+                        name: if d.name.is_empty() {
+                            "Lian Li Galahad II LCD".into()
+                        } else {
+                            d.name
+                        },
+                        backend: BackendKind::LianLi,
+                        vendor: Some("Lian Li".into()),
+                        serial: d.serial.or(Some(d.device_id)),
+                        location: None,
+                        zones,
+                        led_count: 36,
+                    }
                 })
                 .collect()),
             Err(err) => {
@@ -167,80 +195,187 @@ impl LightingBackend for LianLiBackend {
         if self.native_available() {
             return self.apply_native(setting);
         }
-        if self.openrgb_fallback {
-            info!("lianli-daemon native IPC unavailable; trying OpenRGB SDK fallback");
-            return self.apply_openrgb_fallback(setting);
-        }
-        Err(CoreError::msg("lianli-daemon is not reachable"))
+        Err(CoreError::msg(format!(
+            "lianli-daemon is not reachable at {}",
+            self.client.socket_path().display()
+        )))
     }
 
-    fn is_available(&mut self) -> bool {
-        self.native_available()
-            || (self.openrgb_fallback
-                && std::net::TcpStream::connect(format!("127.0.0.1:{}", self.openrgb_port)).is_ok())
+    fn availability(&mut self) -> BackendAvailability {
+        match self.client.daemon_info() {
+            Ok(_) => BackendAvailability::up(),
+            Err(err) => BackendAvailability::down(format!(
+                "lianli-daemon socket {} is unavailable: {err}",
+                self.client.socket_path().display()
+            )),
+        }
     }
 }
 
 impl LcdControl for LianLiBackend {
     fn apply_lcd(&mut self, device_id: &str, setting: &LcdSetting) -> Result<()> {
+        if setting.is_unset() {
+            return Ok(());
+        }
         if !self.native_available() {
             return Err(CoreError::msg(
                 "LCD control requires lianli-daemon native Unix socket IPC",
             ));
         }
-        let serial = if let Some(serial) = setting.serial.clone() {
-            serial
-        } else if let Ok(devices) = self.client.list_devices() {
-            devices
-                .into_iter()
-                .find(|device| device.pid == 0x7395 || device.vid == 0x0416)
-                .map(|device| device.device_id)
-                .unwrap_or_else(|| device_id.to_string())
-        } else {
-            device_id.to_string()
-        };
-        if setting.media_type.is_some() || setting.media_path.is_some() || setting.theme.is_some() {
-            let media_type = setting
-                .media_type
-                .clone()
-                .unwrap_or_else(|| {
-                    if setting.theme.is_some() {
-                        "custom".into()
-                    } else {
-                        "video".into()
-                    }
-                })
-                .to_ascii_lowercase();
-            let config = LcdConfig {
-                index: None,
-                serial: Some(serial.clone()),
-                media_type,
-                path: setting.media_path.clone(),
-                fps: setting.fps,
-                rgb: setting.overlay_color.map(|c| c.as_array()),
-                orientation: setting.orientation.unwrap_or(0.0),
-                template_id: setting.theme.clone(),
-                brightness: setting.brightness,
-            };
-            self.client
-                .set_lcd_media(device_id, config)
-                .map_err(|e| CoreError::msg(e.to_string()))?;
+        let resolved = resolve_lcd_device_id(&mut self.client, device_id, setting)?;
+        if setting.wants_media_write() {
+            apply_lcd_media(&mut self.client, &resolved, setting)?;
         }
         if let Some(brightness) = setting.brightness {
-            self.client
-                .set_lcd_brightness(device_id, brightness.min(100))
-                .map_err(|e| CoreError::msg(e.to_string()))?;
+            apply_lcd_brightness(&mut self.client, &resolved, brightness.min(100))?;
         }
         Ok(())
     }
 }
 
-fn map_effect(effect: &Effect) -> RgbEffect {
-    match effect {
+fn resolve_lcd_device_id(
+    client: &mut LianLiClient,
+    device_id: &str,
+    setting: &LcdSetting,
+) -> Result<String> {
+    if let Some(serial) = &setting.serial {
+        if serial.starts_with("hid:") || serial.contains(':') {
+            return Ok(serial.clone());
+        }
+    }
+    if let Ok(devices) = client.list_devices() {
+        if let Some(device) = devices.into_iter().find(|device| {
+            device.device_id == device_id
+                || device.pid == 0x7395
+                || device.vid == 0x0416
+                || setting
+                    .serial
+                    .as_deref()
+                    .map(|serial| device.device_id.contains(serial))
+                    .unwrap_or(false)
+        }) {
+            return Ok(device.device_id);
+        }
+    }
+    Ok(device_id.to_string())
+}
+
+fn apply_lcd_media(client: &mut LianLiClient, device_id: &str, setting: &LcdSetting) -> Result<()> {
+    let config = client
+        .get_config()
+        .map_err(|e| CoreError::msg(e.to_string()))?;
+    let existing = find_lcd_entry(&config, device_id);
+    let Some(mut merged) = existing.clone() else {
+        return Err(CoreError::msg(format!(
+            "no existing LCD entry for {device_id}; refusing to append a new pathless LCD config"
+        )));
+    };
+    overlay_lcd_fields(&mut merged, setting)?;
+    if existing.as_ref() == Some(&merged) {
+        return Ok(());
+    }
+    let lcd: LcdConfig = serde_json::from_value(merged.clone()).map_err(|e| {
+        CoreError::msg(format!(
+            "merged LCD config is not valid for lianli-daemon 1.1.6: {e}"
+        ))
+    })?;
+    if matches!(
+        lcd.media_type.to_ascii_lowercase().as_str(),
+        "video" | "image" | "gif"
+    ) && lcd.path.as_deref().unwrap_or("").is_empty()
+    {
+        return Err(CoreError::msg(
+            "LCD media write requires an existing or explicit media path",
+        ));
+    }
+    let ipc_id = lcd_ipc_device_id(&merged);
+    client
+        .set_lcd_media(&ipc_id, lcd)
+        .map_err(|e| CoreError::msg(e.to_string()))
+}
+
+fn apply_lcd_brightness(client: &mut LianLiClient, device_id: &str, brightness: u8) -> Result<()> {
+    if current_aio_brightness(client, device_id) == Some(brightness) {
+        return Ok(());
+    }
+    client
+        .set_lcd_brightness(device_id, brightness)
+        .map_err(|e| CoreError::msg(e.to_string()))
+}
+
+fn current_aio_brightness(client: &mut LianLiClient, device_id: &str) -> Option<u8> {
+    let config = client.get_config().ok()?;
+    config
+        .get("aio")
+        .and_then(|aio| aio.get(device_id))
+        .and_then(|entry| entry.get("brightness"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u8)
+}
+
+fn find_lcd_entry(config: &Value, device_id: &str) -> Option<Value> {
+    let lcds = config.get("lcds")?.as_array()?;
+    let wanted = strip_hid(device_id);
+    lcds.iter().find_map(|entry| {
+        let serial = entry.get("serial").and_then(|s| s.as_str()).unwrap_or("");
+        if serial == device_id || strip_hid(serial) == wanted {
+            Some(entry.clone())
+        } else {
+            None
+        }
+    })
+}
+
+fn overlay_lcd_fields(entry: &mut Value, setting: &LcdSetting) -> Result<()> {
+    let obj = entry
+        .as_object_mut()
+        .ok_or_else(|| CoreError::msg("LCD config entry is not an object"))?;
+    if let Some(media_type) = &setting.media_type {
+        obj.insert("type".into(), json!(media_type.to_ascii_lowercase()));
+    }
+    if let Some(path) = &setting.media_path {
+        obj.insert("path".into(), json!(path));
+    }
+    if let Some(fps) = setting.fps {
+        obj.insert("fps".into(), json!(fps));
+    }
+    if let Some(color) = setting.overlay_color {
+        obj.insert("rgb".into(), json!(color.as_array()));
+    }
+    if let Some(orientation) = setting.orientation {
+        obj.insert("orientation".into(), json!(orientation));
+    }
+    if let Some(theme) = &setting.theme {
+        obj.insert("template_id".into(), json!(theme));
+        if setting.media_type.is_none() {
+            obj.insert("type".into(), json!("custom"));
+        }
+    }
+    Ok(())
+}
+
+/// lianli-daemon 1.1.6 `SetLcdMedia` matches `LcdConfig::device_id()`, which is
+/// `serial:{serial}` or `index:{index}`, not the ListDevices `device_id`.
+pub fn lcd_ipc_device_id(entry: &Value) -> String {
+    if let Some(serial) = entry.get("serial").and_then(|s| s.as_str()) {
+        format!("serial:{serial}")
+    } else if let Some(index) = entry.get("index").and_then(|v| v.as_u64()) {
+        format!("index:{index}")
+    } else {
+        "unknown".into()
+    }
+}
+
+fn strip_hid(value: &str) -> &str {
+    value.strip_prefix("hid:").unwrap_or(value)
+}
+
+fn map_effect(effect: &Effect, caps: Option<&RgbDeviceCapabilities>) -> Result<RgbEffect> {
+    let mapped = match effect {
         Effect::Off => RgbEffect::off(),
         Effect::Static { color } => RgbEffect::static_color(color.as_array()),
         Effect::Breathing { color, .. } => RgbEffect::breathing(color.as_array()),
-        Effect::Cycle { .. } => RgbEffect::cycle(),
+        Effect::Cycle { .. } => RgbEffect::rainbow(),
         Effect::Direct { fill, .. } => {
             RgbEffect::static_color(fill.unwrap_or(Rgb::DEFAULT_PURPLE).as_array())
         }
@@ -250,13 +385,73 @@ fn map_effect(effect: &Effect) -> RgbEffect {
             speed,
             brightness,
         } => RgbEffect {
-            mode: name.clone(),
+            mode: canonical_mode_name(name),
             colors: vec![color.unwrap_or(Rgb::DEFAULT_PURPLE).as_array()],
-            speed: speed.unwrap_or(2) as u8,
-            brightness: brightness.unwrap_or(4) as u8,
+            speed: speed.unwrap_or(2).min(4) as u8,
+            brightness: brightness.unwrap_or(4).min(4) as u8,
             direction: "Clockwise".into(),
             scope: "All".into(),
             disabled: false,
         },
+    };
+    if let Some(caps) = caps {
+        if !caps.supported_modes.is_empty()
+            && !caps
+                .supported_modes
+                .iter()
+                .any(|mode| mode.eq_ignore_ascii_case(&mapped.mode))
+        {
+            return Err(CoreError::msg(format!(
+                "RGB mode {} is not supported by {} (supported: {})",
+                mapped.mode,
+                caps.device_id,
+                caps.supported_modes.join(", ")
+            )));
+        }
+        if mapped.mode.eq_ignore_ascii_case("Direct") && !caps.supports_direct {
+            return Err(CoreError::msg(format!(
+                "{} does not support Direct mode",
+                caps.device_id
+            )));
+        }
     }
+    Ok(mapped)
+}
+
+fn canonical_mode_name(name: &str) -> String {
+    match name.to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
+        "off" => "Off".into(),
+        "static" => "Static".into(),
+        "rainbow" => "Rainbow".into(),
+        "rainbowmorph" => "RainbowMorph".into(),
+        "breathing" => "Breathing".into(),
+        "runway" => "Runway".into(),
+        "meteor" => "Meteor".into(),
+        "cycle" | "colorcycle" => "Rainbow".into(),
+        other => other.to_string(),
+    }
+}
+
+fn effect_matches(saved: &Value, wanted: &RgbEffect) -> bool {
+    let mode = saved.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+    if !mode.eq_ignore_ascii_case(&wanted.mode) {
+        return false;
+    }
+    if let Some(colors) = saved.get("colors").and_then(|v| v.as_array()) {
+        let saved_colors: Vec<[u8; 3]> = colors
+            .iter()
+            .filter_map(|c| {
+                let arr = c.as_array()?;
+                Some([
+                    arr.first()?.as_u64()? as u8,
+                    arr.get(1)?.as_u64()? as u8,
+                    arr.get(2)?.as_u64()? as u8,
+                ])
+            })
+            .collect();
+        if !wanted.colors.is_empty() && saved_colors != wanted.colors {
+            return false;
+        }
+    }
+    true
 }

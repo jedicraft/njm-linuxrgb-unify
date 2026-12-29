@@ -30,7 +30,7 @@ fn sample_controllers() -> Vec<OpenRgbController> {
             vendor: "ASUS".into(),
             description: "Aura".into(),
             version: "1".into(),
-            serial: "9876543210".into(),
+            serial: "BOARD".into(),
             location: "HID: /dev/hidraw6".into(),
             active_mode: 0,
             modes: vec![
@@ -64,7 +64,7 @@ fn sample_controllers() -> Vec<OpenRgbController> {
             vendor: "Logitech".into(),
             description: "Keyboard".into(),
             version: "1".into(),
-            serial: "0C76315F3931".into(),
+            serial: "KEYBOARD".into(),
             location: "HID: /dev/hidraw14".into(),
             active_mode: 0,
             modes: vec![sample_mode("Static", Rgb::WHITE)],
@@ -167,7 +167,7 @@ fn client_discovers_controllers_against_mock_server() {
     let controllers = client.list_controllers().unwrap();
     assert_eq!(controllers.len(), 2);
     assert_eq!(controllers[0].name, "ASUS ROG MAXIMUS Z790 DARK HERO");
-    assert_eq!(controllers[0].serial, "9876543210");
+    assert_eq!(controllers[0].serial, "BOARD");
     assert_eq!(controllers[0].zones[0].name, "Aura Mainboard");
     let packets = recorded.lock().unwrap();
     assert!(packets
@@ -190,7 +190,7 @@ fn backend_skips_g512_and_applies_static_color() {
             name: Some(devices[0].name.clone()),
             backend: BackendKind::OpenRgb,
             match_by: DeviceMatch {
-                serial: Some("9876543210".into()),
+                serial: Some("BOARD".into()),
                 ..DeviceMatch::default()
             },
             zones: vec![ZoneSetting {

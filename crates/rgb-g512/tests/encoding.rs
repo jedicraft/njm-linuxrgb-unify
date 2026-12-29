@@ -53,13 +53,16 @@ fn per_key_direct_packets_use_g512_headers() {
         (esc, Rgb::DEFAULT_PURPLE),
         (lookup_key("a").unwrap(), Rgb::new(0, 255, 0)),
     ]);
-    assert!(reports
-        .iter()
-        .any(|r| r.len() == SHORT_REPORT && r[0] == 0x11));
+    assert!(
+        reports.iter().all(|r| r[0] != 0x11 || r.len() != SHORT_REPORT),
+        "G512/G513 logo is driven by native effects, not per-key 0x11 packets"
+    );
     assert!(reports
         .iter()
         .any(|r| r.len() == LONG_REPORT
             && r[0..8] == [0x12, 0xff, 0x0c, 0x3a, 0x00, 0x01, 0x00, 0x0e]));
+    assert!(reports.iter().any(|r| r.len() == LONG_REPORT
+        && r[0..8] == [0x12, 0xff, 0x0c, 0x3a, 0x00, 0x40, 0x00, 0x05]));
     let keys = reports
         .iter()
         .find(|r| r[0..8] == [0x12, 0xff, 0x0c, 0x3a, 0x00, 0x01, 0x00, 0x0e])

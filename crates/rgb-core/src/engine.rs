@@ -1,4 +1,4 @@
-use crate::backend::{LcdControl, LightingBackend};
+use crate::backend::{BackendAvailability, LcdControl, LightingBackend};
 use crate::device::{BackendKind, DeviceId, DiscoveredDevice};
 use crate::effect::DeviceSetting;
 use crate::error::{CoreError, Result};
@@ -119,7 +119,11 @@ impl Engine {
 
         let apply_result = self.dispatch_lighting(owner, setting);
         let lcd_result = if let Some(lcd) = &setting.lcd {
-            self.dispatch_lcd(&setting.id, lcd)
+            if lcd.is_unset() {
+                Ok(())
+            } else {
+                self.dispatch_lcd(&setting.id, lcd)
+            }
         } else {
             Ok(())
         };
@@ -163,11 +167,35 @@ impl Engine {
     }
 
     pub fn backend_available(&mut self, kind: BackendKind) -> bool {
+        self.backend_availability(kind).available
+    }
+
+    pub fn backend_availability(&mut self, kind: BackendKind) -> BackendAvailability {
         self.backends
             .iter_mut()
             .find(|b| b.kind() == kind)
-            .map(|b| b.is_available())
-            .unwrap_or(false)
+            .map(|b| b.availability())
+            .unwrap_or_else(|| BackendAvailability::down(format!("backend {kind} is not registered")))
+    }
+
+    /// Apply only the profile devices owned by `kind`. Used when a backend
+    /// becomes available after the control socket is already listening.
+    pub fn apply_profile_for_backend(
+        &mut self,
+        profile: &Profile,
+        kind: BackendKind,
+    ) -> Result<ApplyReport> {
+        profile.validate()?;
+        let mut results = Vec::new();
+        for setting in profile.devices.values() {
+            if setting.backend == kind {
+                results.push(self.apply_device_setting(setting));
+            }
+        }
+        Ok(ApplyReport {
+            profile: profile.name.clone(),
+            results,
+        })
     }
 
     pub fn set_owner(&mut self, id: DeviceId, backend: BackendKind) {

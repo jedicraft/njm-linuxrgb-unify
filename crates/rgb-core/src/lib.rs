@@ -13,13 +13,13 @@ pub mod ownership;
 pub mod profile;
 pub mod store;
 
-pub use backend::{LcdControl, LightingBackend};
+pub use backend::{BackendAvailability, LcdControl, LightingBackend};
 pub use color::Rgb;
 pub use device::{BackendKind, DeviceId, DeviceMatch, DiscoveredDevice, ZoneInfo};
 pub use effect::{DeviceSetting, Effect, LcdSetting, ZoneSetting};
 pub use engine::{ApplyReport, DeviceApplyResult, Engine};
 pub use error::{CoreError, Result};
-pub use ipc::{DaemonRequest, DaemonResponse, DaemonStatus, DEFAULT_SOCKET_PATH};
+pub use ipc::{BackendStatus, DaemonRequest, DaemonResponse, DaemonStatus, DEFAULT_SOCKET_PATH};
 pub use ownership::OwnershipTable;
 pub use profile::Profile;
 pub use store::{load_profile_file, save_profile_file, ProfileStore};

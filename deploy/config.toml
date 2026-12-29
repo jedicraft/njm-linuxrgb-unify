@@ -13,6 +13,8 @@ manage_openrgb = true
 # openrgb_appimage = "/opt/OpenRGB.AppImage"
 lianli_socket = "/run/lianli/lianli-daemon.sock"
 lianli_config = "/var/lib/lianli/config.json"
-lianli_openrgb_fallback = true
+# Lian Li RGB is applied only through lianli-daemon. The Galahad II Vision
+# firmware does not support Direct mode, so an OpenRGB fallback is unused.
+lianli_openrgb_fallback = false
 lianli_openrgb_port = 6743
 startup_retry_secs = 60
