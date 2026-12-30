@@ -55,14 +55,10 @@ impl DaemonRuntime {
         let profile = self.store.load(name)?;
         let report = self.engine.apply_profile(&profile)?;
         self.active_profile = Some(name.to_string());
-        self.applied_backends = [
-            BackendKind::OpenRgb,
-            BackendKind::LianLi,
-            BackendKind::G512,
-        ]
-        .into_iter()
-        .filter(|kind| self.engine.backend_available(*kind))
-        .collect();
+        self.applied_backends = [BackendKind::OpenRgb, BackendKind::LianLi, BackendKind::G512]
+            .into_iter()
+            .filter(|kind| self.engine.backend_available(*kind))
+            .collect();
         Ok(report)
     }
 
@@ -234,12 +230,16 @@ impl DaemonRuntime {
                     .get("name")
                     .and_then(|v| v.as_str())
                     .unwrap_or("openrgb");
-                let color = device
+                let colors: Vec<Rgb> = device
                     .get("colors")
                     .and_then(|v| v.as_array())
-                    .and_then(|colors| colors.first())
-                    .and_then(|c| serde_json::from_value::<Rgb>(c.clone()).ok())
-                    .unwrap_or(Rgb::DEFAULT_PURPLE);
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|c| serde_json::from_value::<Rgb>(c.clone()).ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let setting = DeviceSetting {
                     id: name.to_string(),
                     name: Some(name.to_string()),
@@ -249,6 +249,7 @@ impl DaemonRuntime {
                         serial: device
                             .get("serial")
                             .and_then(|v| v.as_str())
+                            .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(|s| s.to_string()),
                         location: device
@@ -259,7 +260,7 @@ impl DaemonRuntime {
                         ..DeviceMatch::default()
                     },
                     zones: Vec::new(),
-                    effect: Some(Effect::Static { color }),
+                    effect: Some(restore_openrgb_effect(device, &colors)),
                     lcd: None,
                 };
                 results.push(self.engine.apply_device_setting(&setting));
@@ -393,8 +394,12 @@ impl DaemonRuntime {
                 .or_else(|| Some(device.to_string())),
             backend: owner,
             match_by: DeviceMatch {
-                serial: matched.and_then(|d| d.serial.clone()).or_else(|| Some(device.to_string())),
-                name: matched.map(|d| d.name.clone()).or_else(|| Some(device.to_string())),
+                serial: matched
+                    .and_then(|d| d.serial.clone())
+                    .or_else(|| Some(device.to_string())),
+                name: matched
+                    .map(|d| d.name.clone())
+                    .or_else(|| Some(device.to_string())),
                 location: matched.and_then(|d| d.location.clone()),
                 ..DeviceMatch::default()
             },
@@ -407,6 +412,42 @@ impl DaemonRuntime {
             lcd: None,
         };
         Ok(self.engine.apply_device_setting(&setting))
+    }
+}
+
+fn restore_openrgb_effect(device: &serde_json::Value, colors: &[Rgb]) -> Effect {
+    let fill = colors.first().copied().unwrap_or(Rgb::DEFAULT_PURPLE);
+    let mixed = colors.windows(2).any(|pair| pair[0] != pair[1]);
+    if mixed {
+        let mut map = std::collections::BTreeMap::new();
+        for (idx, color) in colors.iter().enumerate() {
+            map.insert(idx.to_string(), *color);
+        }
+        return Effect::Direct {
+            colors: map,
+            fill: Some(fill),
+        };
+    }
+    let mode = device
+        .get("active_mode")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Static");
+    if mode.eq_ignore_ascii_case("Direct") || mode.eq_ignore_ascii_case("Custom") {
+        return Effect::Direct {
+            colors: std::collections::BTreeMap::new(),
+            fill: Some(fill),
+        };
+    }
+    if mode.eq_ignore_ascii_case("Static") {
+        return Effect::Static { color: fill };
+    }
+    Effect::Mode {
+        name: mode.to_string(),
+        color: Some(fill),
+        speed: None,
+        brightness: None,
     }
 }
 

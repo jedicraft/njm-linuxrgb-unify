@@ -1,10 +1,26 @@
 use clap::{Parser, Subcommand};
 use rgb_core::ipc::{DaemonRequest, DaemonResponse, DEFAULT_SOCKET_PATH};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
+
+/// Kills a smoke-spawned daemon and removes its socket on every exit path.
+struct SmokeChild {
+    child: Option<Child>,
+    socket: PathBuf,
+}
+
+impl Drop for SmokeChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&self.socket);
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "rgb-master", about = "CLI client for rgb-masterd")]
@@ -98,7 +114,9 @@ async fn main() -> anyhow::Result<()> {
             color,
             zone,
         },
-        CommandKind::ImportLianli { path, save_as } => DaemonRequest::ImportLianLi { path, save_as },
+        CommandKind::ImportLianli { path, save_as } => {
+            DaemonRequest::ImportLianLi { path, save_as }
+        }
         CommandKind::ImportOpenrgb { path, save_as } => {
             DaemonRequest::ImportOpenRgb { path, save_as }
         }
@@ -127,7 +145,10 @@ async fn run_smoke(
     profile_dir: PathBuf,
     config: PathBuf,
 ) -> anyhow::Result<()> {
-    let mut child = None;
+    let mut child = SmokeChild {
+        child: None,
+        socket: socket.clone(),
+    };
     if UnixStream::connect(&socket).await.is_err() {
         let daemon = find_daemon_binary()?;
         let spawned = Command::new(&daemon)
@@ -143,7 +164,7 @@ async fn run_smoke(
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()?;
-        child = Some(spawned);
+        child.child = Some(spawned);
         wait_for_socket(&socket).await?;
     }
 
@@ -165,10 +186,7 @@ async fn run_smoke(
             .get("id")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
-        let name = device
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or(id);
+        let name = device.get("name").and_then(|v| v.as_str()).unwrap_or(id);
         let backend = device
             .get("backend")
             .and_then(|v| v.as_str())
@@ -223,9 +241,7 @@ async fn run_smoke(
             .unwrap_or(false)
     });
     if has_g512 {
-        println!(
-            "G512/G513 cannot report previous colors; applying restore color {restore_g512}"
-        );
+        println!("G512/G513 cannot report previous colors; applying restore color {restore_g512}");
         if let Some(device) = device_list.iter().find(|device| {
             device
                 .get("backend")
@@ -252,11 +268,7 @@ async fn run_smoke(
         println!("{note}");
     }
 
-    if let Some(mut child) = child {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = std::fs::remove_file(&socket);
-    }
+    drop(child);
     Ok(())
 }
 

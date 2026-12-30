@@ -18,6 +18,17 @@ pub const PKT_UPDATE_SINGLE_LED: u32 = 1052;
 pub const PKT_SET_CUSTOM_MODE: u32 = 1100;
 pub const PKT_UPDATE_MODE: u32 = 1101;
 
+/// OpenRGB `MODE_FLAG_HAS_PER_LED_COLOR`.
+pub const MODE_FLAG_HAS_PER_LED_COLOR: u32 = 1 << 5;
+/// OpenRGB `MODE_FLAG_HAS_MODE_SPECIFIC_COLOR`.
+pub const MODE_FLAG_HAS_MODE_SPECIFIC_COLOR: u32 = 1 << 6;
+/// OpenRGB `MODE_FLAG_HAS_BRIGHTNESS`.
+pub const MODE_FLAG_HAS_BRIGHTNESS: u32 = 1 << 4;
+/// OpenRGB `MODE_COLORS_PER_LED`.
+pub const MODE_COLORS_PER_LED: u32 = 1;
+/// OpenRGB `MODE_COLORS_MODE_SPECIFIC`.
+pub const MODE_COLORS_MODE_SPECIFIC: u32 = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PacketHeader {
     pub device_id: u32,
@@ -109,6 +120,23 @@ pub struct OpenRgbController {
     pub colors: Vec<Rgb>,
 }
 
+impl OpenRgbMode {
+    /// True when this mode paints from the per-LED color buffer (`UpdateLEDs`).
+    pub fn uses_per_led_colors(&self) -> bool {
+        self.color_mode == MODE_COLORS_PER_LED || self.flags & MODE_FLAG_HAS_PER_LED_COLOR != 0
+    }
+
+    /// True when this mode takes one (or a few) colors on the mode itself.
+    pub fn uses_mode_specific_colors(&self) -> bool {
+        self.color_mode == MODE_COLORS_MODE_SPECIFIC
+            || self.flags & MODE_FLAG_HAS_MODE_SPECIFIC_COLOR != 0
+    }
+
+    pub fn has_brightness(&self) -> bool {
+        self.flags & MODE_FLAG_HAS_BRIGHTNESS != 0
+    }
+}
+
 impl OpenRgbController {
     pub fn find_mode(&self, names: &[&str]) -> Option<(usize, &OpenRgbMode)> {
         for wanted in names {
@@ -122,6 +150,19 @@ impl OpenRgbController {
             }
         }
         None
+    }
+
+    pub fn find_per_led_mode(&self) -> Option<(usize, &OpenRgbMode)> {
+        self.modes
+            .iter()
+            .enumerate()
+            .find(|(_, mode)| mode.uses_per_led_colors() && !mode.uses_mode_specific_colors())
+            .or_else(|| {
+                self.modes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, mode)| mode.uses_per_led_colors())
+            })
     }
 }
 
@@ -194,7 +235,7 @@ pub fn parse_device_block(index: u32, body: &[u8], protocol: u32) -> Result<Open
     };
     let description = cur.string()?;
     let version = cur.string()?;
-    let serial = cur.string()?;
+    let serial = cur.string()?.trim().to_string();
     let location = cur.string()?;
     let num_modes = cur.u16()?;
     let active_mode = cur.i32()?;
@@ -442,7 +483,7 @@ pub fn sample_mode(name: &str, color: Rgb) -> OpenRgbMode {
     OpenRgbMode {
         name: name.into(),
         value: 0,
-        flags: 0,
+        flags: MODE_FLAG_HAS_MODE_SPECIFIC_COLOR,
         speed_min: 0,
         speed_max: 0,
         brightness_min: 0,
@@ -452,7 +493,7 @@ pub fn sample_mode(name: &str, color: Rgb) -> OpenRgbMode {
         speed: 0,
         brightness: 100,
         direction: 0,
-        color_mode: 2,
+        color_mode: MODE_COLORS_MODE_SPECIFIC,
         colors: vec![color],
     }
 }
