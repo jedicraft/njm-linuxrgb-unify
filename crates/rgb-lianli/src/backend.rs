@@ -154,36 +154,58 @@ impl LightingBackend for LianLiBackend {
 
     fn discover(&mut self) -> Result<Vec<DiscoveredDevice>> {
         match self.client.list_devices() {
-            Ok(devices) => Ok(devices
-                .into_iter()
-                .filter(|d| d.has_rgb || d.has_lcd || d.pid == 0x7395)
-                .map(|d| {
-                    let zones = vec![
-                        ZoneInfo {
-                            name: "Pump Head".into(),
-                            led_count: 12,
-                        },
-                        ZoneInfo {
-                            name: "Fans".into(),
-                            led_count: 24,
-                        },
-                    ];
-                    DiscoveredDevice {
-                        id: DeviceId::new(d.device_id.clone()),
-                        name: if d.name.is_empty() {
-                            "Lian Li Galahad II LCD".into()
-                        } else {
-                            d.name
-                        },
-                        backend: BackendKind::LianLi,
-                        vendor: Some("Lian Li".into()),
-                        serial: d.serial.or(Some(d.device_id)),
-                        location: None,
-                        zones,
-                        led_count: 36,
-                    }
-                })
-                .collect()),
+            Ok(devices) => {
+                let caps = self.client.get_rgb_capabilities().unwrap_or_default();
+                Ok(devices
+                    .into_iter()
+                    .filter(|d| d.has_rgb || d.has_lcd || d.pid == 0x7395)
+                    .map(|d| {
+                        let modes = caps
+                            .iter()
+                            .find(|cap| cap.device_id == d.device_id)
+                            .map(|cap| cap.supported_modes.clone())
+                            .filter(|modes| !modes.is_empty())
+                            .unwrap_or_else(|| {
+                                vec![
+                                    "Off".into(),
+                                    "Static".into(),
+                                    "Breathing".into(),
+                                    "Rainbow".into(),
+                                    "RainbowMorph".into(),
+                                    "Runway".into(),
+                                    "Meteor".into(),
+                                ]
+                            });
+                        let zones = vec![
+                            ZoneInfo {
+                                name: "Pump Head".into(),
+                                led_count: 12,
+                            },
+                            ZoneInfo {
+                                name: "Fans".into(),
+                                led_count: 24,
+                            },
+                        ];
+                        DiscoveredDevice {
+                            id: DeviceId::new(d.device_id.clone()),
+                            name: if d.name.is_empty() {
+                                "Lian Li Galahad II LCD".into()
+                            } else {
+                                d.name
+                            },
+                            backend: BackendKind::LianLi,
+                            vendor: Some("Lian Li".into()),
+                            serial: d.serial.or(Some(d.device_id)),
+                            location: None,
+                            zones,
+                            led_count: 36,
+                            modes,
+                            active_mode: None,
+                            color: None,
+                        }
+                    })
+                    .collect())
+            }
             Err(err) => {
                 warn!(error = %err, "lianli-daemon discovery failed");
                 Ok(Vec::new())

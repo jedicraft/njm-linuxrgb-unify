@@ -40,6 +40,12 @@ pub trait LightingBackend: Send {
 
     fn apply_device(&mut self, setting: &DeviceSetting) -> Result<()>;
 
+    /// Modes reported for one discovered device. Empty when the backend
+    /// already filled [`crate::device::DiscoveredDevice::modes`].
+    fn device_modes(&mut self, _device: &crate::device::DiscoveredDevice) -> Vec<String> {
+        Vec::new()
+    }
+
     fn is_available(&mut self) -> bool {
         self.availability().available
     }

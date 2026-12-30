@@ -74,6 +74,14 @@ impl Engine {
                 Err(err) => warn!(backend = backend.name(), error = %err, "discover failed"),
             }
         }
+        for device in &mut devices {
+            if device.modes.is_empty() {
+                if let Some(backend) = self.backends.iter_mut().find(|b| b.kind() == device.backend)
+                {
+                    device.modes = backend.device_modes(device);
+                }
+            }
+        }
         devices
     }
 

@@ -455,6 +455,17 @@ fn to_discovered(controller: &OpenRgbController) -> DiscoveredDevice {
             })
             .collect(),
         led_count: controller.leds.len() as u32,
+        modes: controller.modes.iter().map(|m| m.name.clone()).collect(),
+        active_mode: controller
+            .modes
+            .get(controller.active_mode.max(0) as usize)
+            .map(|m| m.name.clone()),
+        color: controller.colors.first().copied().or_else(|| {
+            controller
+                .modes
+                .get(controller.active_mode.max(0) as usize)
+                .and_then(|m| m.colors.first().copied())
+        }),
     }
 }
 

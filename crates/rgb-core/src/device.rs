@@ -90,6 +90,13 @@ pub struct DiscoveredDevice {
     pub location: Option<String>,
     pub zones: Vec<ZoneInfo>,
     pub led_count: u32,
+    /// Lighting modes this device currently reports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<crate::color::Rgb>,
 }
 
 /// USB / I2C / HID match criteria stored in a profile.

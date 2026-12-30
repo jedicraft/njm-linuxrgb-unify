@@ -7,7 +7,10 @@ use rgb_core::effect::{DeviceSetting, Effect, ZoneSetting};
 use rgb_core::engine::Engine;
 use rgb_core::import_lianli::import_lianli_config;
 use rgb_core::import_openrgb::{import_openrgb_orp, snapshot_to_profile};
-use rgb_core::ipc::{BackendStatus, DaemonRequest, DaemonResponse, DaemonStatus};
+use rgb_core::ipc::{
+    scale_color, BackendStatus, DaemonRequest, DaemonResponse, DaemonStatus, ModesPayload,
+    ProfilesPayload, UiState,
+};
 use rgb_core::ownership::OwnershipTable;
 use rgb_core::profile::Profile;
 use rgb_core::store::ProfileStore;
@@ -26,6 +29,9 @@ pub struct DaemonRuntime {
     pub store: ProfileStore,
     pub active_profile: Option<String>,
     applied_backends: HashSet<BackendKind>,
+    live: Option<Profile>,
+    brightness: u8,
+    lighting_on: bool,
 }
 
 impl DaemonRuntime {
@@ -48,13 +54,18 @@ impl DaemonRuntime {
             store,
             active_profile: None,
             applied_backends: HashSet::new(),
+            live: None,
+            brightness: 100,
+            lighting_on: true,
         }
     }
 
     pub fn apply_named_profile(&mut self, name: &str) -> rgb_core::Result<rgb_core::ApplyReport> {
         let profile = self.store.load(name)?;
-        let report = self.engine.apply_profile(&profile)?;
+        let report = self.apply_live_profile(&profile)?;
         self.active_profile = Some(name.to_string());
+        self.live = Some(profile);
+        self.lighting_on = true;
         self.applied_backends = [BackendKind::OpenRgb, BackendKind::LianLi, BackendKind::G512]
             .into_iter()
             .filter(|kind| self.engine.backend_available(*kind))
@@ -101,6 +112,11 @@ impl DaemonRuntime {
         match request {
             DaemonRequest::Status => DaemonResponse::ok(self.status()),
             DaemonRequest::Devices => DaemonResponse::ok(self.engine.discover_all()),
+            DaemonRequest::State => DaemonResponse::ok(self.ui_state()),
+            DaemonRequest::ListModes { device } => match self.list_modes(&device) {
+                Ok(payload) => DaemonResponse::ok(payload),
+                Err(err) => DaemonResponse::error(err.to_string()),
+            },
             DaemonRequest::Apply { profile } => match self.apply_named_profile(&profile) {
                 Ok(report) => DaemonResponse::ok(report),
                 Err(err) => DaemonResponse::error(err.to_string()),
@@ -113,6 +129,47 @@ impl DaemonRuntime {
                 Ok(report) => DaemonResponse::ok(report),
                 Err(err) => DaemonResponse::error(err.to_string()),
             },
+            DaemonRequest::SetEffect {
+                device,
+                zone,
+                mode,
+                color,
+            } => match self.set_effect(&device, zone.as_deref(), &mode, color.as_deref()) {
+                Ok(report) => DaemonResponse::ok(report),
+                Err(err) => DaemonResponse::error(err.to_string()),
+            },
+            DaemonRequest::SyncAll { color } => match self.sync_all(&color) {
+                Ok(report) => DaemonResponse::ok(report),
+                Err(err) => DaemonResponse::error(err.to_string()),
+            },
+            DaemonRequest::AllOff => match self.all_off() {
+                Ok(report) => DaemonResponse::ok(report),
+                Err(err) => DaemonResponse::error(err.to_string()),
+            },
+            DaemonRequest::AllOn => match self.all_on() {
+                Ok(report) => DaemonResponse::ok(report),
+                Err(err) => DaemonResponse::error(err.to_string()),
+            },
+            DaemonRequest::Brightness { percent } => match self.set_brightness(percent) {
+                Ok(report) => DaemonResponse::ok(report),
+                Err(err) => DaemonResponse::error(err.to_string()),
+            },
+            DaemonRequest::ListProfiles => match self.store.list() {
+                Ok(profiles) => DaemonResponse::ok(ProfilesPayload {
+                    profiles,
+                    active_profile: self.active_profile.clone(),
+                }),
+                Err(err) => DaemonResponse::error(err.to_string()),
+            },
+            DaemonRequest::SaveProfile { name, profile } => {
+                match self.save_profile(&name, profile) {
+                    Ok(path) => DaemonResponse::ok(serde_json::json!({
+                        "saved": path,
+                        "name": name,
+                    })),
+                    Err(err) => DaemonResponse::error(err.to_string()),
+                }
+            }
             DaemonRequest::ImportLianLi { path, save_as } => {
                 let path = path
                     .map(std::path::PathBuf::from)
@@ -411,8 +468,333 @@ impl DaemonRuntime {
             effect: Some(Effect::Static { color: rgb }),
             lcd: None,
         };
-        Ok(self.engine.apply_device_setting(&setting))
+        let result = self.engine.apply_device_setting(&setting);
+        self.remember_setting(setting);
+        self.lighting_on = true;
+        Ok(result)
     }
+
+    fn ui_state(&mut self) -> UiState {
+        let status = self.status();
+        let devices = self.engine.discover_all();
+        let profiles = self.store.list().unwrap_or_default();
+        UiState {
+            status,
+            devices,
+            profiles,
+            brightness: self.brightness,
+            lighting_on: self.lighting_on,
+        }
+    }
+
+    fn list_modes(&mut self, device: &str) -> rgb_core::Result<ModesPayload> {
+        let devices = self.engine.discover_all();
+        let matched = find_device(&devices, device)
+            .ok_or_else(|| rgb_core::CoreError::msg(format!("device not found: {device}")))?;
+        Ok(ModesPayload {
+            device: matched.id.to_string(),
+            modes: matched.modes.clone(),
+            active_mode: matched.active_mode.clone(),
+        })
+    }
+
+    fn set_effect(
+        &mut self,
+        device: &str,
+        zone: Option<&str>,
+        mode: &str,
+        color: Option<&str>,
+    ) -> rgb_core::Result<rgb_core::engine::DeviceApplyResult> {
+        let rgb = match color {
+            Some(value) => Some(Rgb::from_hex(value)?),
+            None => None,
+        };
+        let effect = effect_from_mode(mode, rgb);
+        let setting = self.setting_for(device, zone, effect)?;
+        let result = self.engine.apply_device_setting(&setting);
+        self.remember_setting(setting);
+        self.lighting_on = !mode.eq_ignore_ascii_case("off");
+        Ok(result)
+    }
+
+    fn sync_all(&mut self, color: &str) -> rgb_core::Result<rgb_core::ApplyReport> {
+        let rgb = Rgb::from_hex(color)?;
+        let devices = self.engine.discover_all();
+        let mut results = Vec::new();
+        for device in devices {
+            let setting = setting_from_discovered(&device, Effect::Static { color: rgb });
+            results.push(self.engine.apply_device_setting(&setting));
+            self.remember_setting(setting);
+        }
+        self.lighting_on = true;
+        Ok(rgb_core::ApplyReport {
+            profile: "sync-all".into(),
+            results,
+        })
+    }
+
+    fn all_off(&mut self) -> rgb_core::Result<rgb_core::ApplyReport> {
+        if self.live.is_none() {
+            self.live = Some(self.capture_profile("live")?);
+        }
+        let devices = self.engine.discover_all();
+        let mut results = Vec::new();
+        for device in devices {
+            let setting = setting_from_discovered(&device, Effect::Off);
+            results.push(self.engine.apply_device_setting(&setting));
+        }
+        self.lighting_on = false;
+        Ok(rgb_core::ApplyReport {
+            profile: "all-off".into(),
+            results,
+        })
+    }
+
+    fn all_on(&mut self) -> rgb_core::Result<rgb_core::ApplyReport> {
+        if let Some(profile) = self.live.clone() {
+            let report = self.apply_live_profile(&profile)?;
+            self.lighting_on = true;
+            return Ok(report);
+        }
+        self.reload_and_reapply()
+    }
+
+    fn set_brightness(&mut self, percent: u8) -> rgb_core::Result<rgb_core::ApplyReport> {
+        self.brightness = percent.min(100);
+        let profile = match self.live.clone() {
+            Some(profile) => profile,
+            None => self.capture_profile("live")?,
+        };
+        self.live = Some(profile.clone());
+        let report = self.apply_live_profile(&profile)?;
+        self.lighting_on = self.brightness > 0;
+        Ok(report)
+    }
+
+    fn save_profile(
+        &mut self,
+        name: &str,
+        profile: Option<Profile>,
+    ) -> rgb_core::Result<std::path::PathBuf> {
+        let name = sanitize_profile_name(name)?;
+        let mut profile = match profile {
+            Some(mut profile) => {
+                profile.name = name.clone();
+                profile
+            }
+            None => self.capture_profile(&name)?,
+        };
+        profile.name = name;
+        self.store.save(&profile)
+    }
+
+    fn capture_profile(&mut self, name: &str) -> rgb_core::Result<Profile> {
+        if let Some(live) = &self.live {
+            let mut profile = live.clone();
+            profile.name = name.to_string();
+            return Ok(profile);
+        }
+        let mut profile = Profile::new(name);
+        for device in self.engine.discover_all() {
+            let color = device.color.unwrap_or(Rgb::DEFAULT_PURPLE);
+            let mode = device
+                .active_mode
+                .clone()
+                .unwrap_or_else(|| "Static".into());
+            let setting = setting_from_discovered(&device, effect_from_mode(&mode, Some(color)));
+            profile.devices.insert(device.id.to_string(), setting);
+        }
+        Ok(profile)
+    }
+
+    fn apply_live_profile(&mut self, profile: &Profile) -> rgb_core::Result<rgb_core::ApplyReport> {
+        if self.brightness == 100 {
+            return self.engine.apply_profile(profile);
+        }
+        let scaled = scale_profile(profile, self.brightness);
+        self.engine.apply_profile(&scaled)
+    }
+
+    fn setting_for(
+        &mut self,
+        device: &str,
+        zone: Option<&str>,
+        effect: Effect,
+    ) -> rgb_core::Result<DeviceSetting> {
+        let discovered = self.engine.discover_all();
+        let matched = find_device(&discovered, device);
+        let owner = matched
+            .map(|d| d.backend)
+            .or_else(|| {
+                self.engine
+                    .ownership()
+                    .owner_of(&rgb_core::DeviceId::new(device))
+            })
+            .unwrap_or(BackendKind::OpenRgb);
+        Ok(DeviceSetting {
+            id: matched
+                .map(|d| d.id.to_string())
+                .unwrap_or_else(|| device.to_string()),
+            name: matched
+                .map(|d| d.name.clone())
+                .or_else(|| Some(device.to_string())),
+            backend: owner,
+            match_by: DeviceMatch {
+                serial: matched
+                    .and_then(|d| d.serial.clone())
+                    .or_else(|| Some(device.to_string())),
+                name: matched
+                    .map(|d| d.name.clone())
+                    .or_else(|| Some(device.to_string())),
+                location: matched.and_then(|d| d.location.clone()),
+                ..DeviceMatch::default()
+            },
+            zones: vec![ZoneSetting {
+                name: zone.unwrap_or("All").to_string(),
+                index: zone.and_then(|z| z.parse().ok()).or_else(|| {
+                    matched.and_then(|d| {
+                        zone.and_then(|name| {
+                            d.zones
+                                .iter()
+                                .position(|z| z.name.eq_ignore_ascii_case(name))
+                                .map(|idx| idx as u8)
+                        })
+                    })
+                }),
+                effect: effect.clone(),
+            }],
+            effect: Some(effect),
+            lcd: None,
+        })
+    }
+
+    fn remember_setting(&mut self, setting: DeviceSetting) {
+        let profile = self.live.get_or_insert_with(|| Profile::new("live"));
+        profile.devices.insert(setting.id.clone(), setting);
+    }
+}
+
+fn find_device<'a>(
+    devices: &'a [rgb_core::DiscoveredDevice],
+    device: &str,
+) -> Option<&'a rgb_core::DiscoveredDevice> {
+    devices.iter().find(|d| {
+        d.id.as_str() == device
+            || d.name.eq_ignore_ascii_case(device)
+            || d.serial.as_deref() == Some(device)
+            || d.location.as_deref() == Some(device)
+    })
+}
+
+fn setting_from_discovered(device: &rgb_core::DiscoveredDevice, effect: Effect) -> DeviceSetting {
+    DeviceSetting {
+        id: device.id.to_string(),
+        name: Some(device.name.clone()),
+        backend: device.backend,
+        match_by: DeviceMatch {
+            serial: device.serial.clone(),
+            name: Some(device.name.clone()),
+            location: device.location.clone(),
+            ..DeviceMatch::default()
+        },
+        zones: device
+            .zones
+            .iter()
+            .enumerate()
+            .map(|(idx, zone)| ZoneSetting {
+                name: zone.name.clone(),
+                index: Some(idx as u8),
+                effect: effect.clone(),
+            })
+            .collect(),
+        effect: Some(effect),
+        lcd: None,
+    }
+}
+
+fn effect_from_mode(mode: &str, color: Option<Rgb>) -> Effect {
+    match mode.to_ascii_lowercase().as_str() {
+        "off" => Effect::Off,
+        "static" => Effect::Static {
+            color: color.unwrap_or(Rgb::DEFAULT_PURPLE),
+        },
+        "breathing" => Effect::Breathing {
+            color: color.unwrap_or(Rgb::DEFAULT_PURPLE),
+            period_ms: 2000,
+        },
+        "cycle" | "rainbow" | "spectrum cycle" | "color cycle" => Effect::Cycle { period_ms: 2000 },
+        "direct" => Effect::Direct {
+            colors: Default::default(),
+            fill: color,
+        },
+        _ => Effect::Mode {
+            name: mode.to_string(),
+            color,
+            speed: None,
+            brightness: None,
+        },
+    }
+}
+
+fn scale_profile(profile: &Profile, percent: u8) -> Profile {
+    let mut scaled = profile.clone();
+    for setting in scaled.devices.values_mut() {
+        if let Some(effect) = &setting.effect {
+            setting.effect = Some(scale_effect(effect, percent));
+        }
+        for zone in &mut setting.zones {
+            zone.effect = scale_effect(&zone.effect, percent);
+        }
+    }
+    scaled
+}
+
+fn scale_effect(effect: &Effect, percent: u8) -> Effect {
+    match effect {
+        Effect::Off => Effect::Off,
+        Effect::Static { color } => Effect::Static {
+            color: scale_color(*color, percent),
+        },
+        Effect::Direct { colors, fill } => Effect::Direct {
+            colors: colors
+                .iter()
+                .map(|(k, c)| (k.clone(), scale_color(*c, percent)))
+                .collect(),
+            fill: fill.map(|c| scale_color(c, percent)),
+        },
+        Effect::Breathing { color, period_ms } => Effect::Breathing {
+            color: scale_color(*color, percent),
+            period_ms: *period_ms,
+        },
+        Effect::Cycle { period_ms } => Effect::Cycle {
+            period_ms: *period_ms,
+        },
+        Effect::Mode {
+            name,
+            color,
+            speed,
+            brightness,
+        } => Effect::Mode {
+            name: name.clone(),
+            color: color.map(|c| scale_color(c, percent)),
+            speed: *speed,
+            brightness: *brightness,
+        },
+    }
+}
+
+fn sanitize_profile_name(name: &str) -> rgb_core::Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Err(rgb_core::CoreError::InvalidProfile(
+            "profile name must be a simple file stem".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn restore_openrgb_effect(device: &serde_json::Value, colors: &[Rgb]) -> Effect {

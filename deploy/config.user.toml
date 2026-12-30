@@ -1,0 +1,10 @@
+# User-session defaults. install.sh writes socket_path and profile_dir from XDG.
+default_profile = "default"
+openrgb_host = "127.0.0.1"
+openrgb_port = 6742
+manage_openrgb = true
+lianli_socket = "/run/lianli/lianli-daemon.sock"
+lianli_config = "/var/lib/lianli/config.json"
+lianli_openrgb_fallback = false
+lianli_openrgb_port = 6743
+startup_retry_secs = 60

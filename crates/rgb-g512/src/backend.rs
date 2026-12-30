@@ -159,6 +159,15 @@ impl<T: HidTransport> LightingBackend for G512Backend<T> {
                 },
             ],
             led_count: 116,
+            modes: vec![
+                "Off".into(),
+                "Static".into(),
+                "Breathing".into(),
+                "Cycle".into(),
+                "Direct".into(),
+            ],
+            active_mode: None,
+            color: None,
         }])
     }
 

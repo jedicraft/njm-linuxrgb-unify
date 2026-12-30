@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=rgb-master
+Comment=Unified RGB lighting control
+Exec=@BINDIR@/rgb-master-ui --window
+Icon=rgb-master
+Terminal=false
+Categories=Settings;HardwareSettings;
+StartupNotify=false

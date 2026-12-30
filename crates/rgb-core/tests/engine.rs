@@ -34,6 +34,9 @@ impl LightingBackend for MockBackend {
                 led_count: 1,
             }],
             led_count: 1,
+            modes: vec!["Static".into(), "Off".into()],
+            active_mode: Some("Static".into()),
+            color: Some(Rgb::DEFAULT_PURPLE),
         }])
     }
 
@@ -250,6 +253,9 @@ fn dram_match_uses_i2c_address_not_bus_number() {
         location: Some("I2C: /dev/i2c-9, address 0x70".into()),
         zones: vec![],
         led_count: 8,
+        modes: Vec::new(),
+        active_mode: None,
+        color: None,
     };
     assert!(criteria.matches_discovered(&device));
 }

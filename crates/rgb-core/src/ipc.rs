@@ -1,9 +1,38 @@
+use crate::color::Rgb;
 use crate::device::DiscoveredDevice;
 use crate::engine::ApplyReport;
+use crate::profile::Profile;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// Default system socket for rgb-masterd.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/rgb-master/rgb-master.sock";
+
+/// Resolve the control socket from the environment.
+///
+/// Order: `RGB_MASTER_SOCKET`, `$XDG_RUNTIME_DIR/rgb-master.sock` when it
+/// exists or when a user runtime dir is present, then the system path.
+pub fn resolve_socket_path() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("RGB_MASTER_SOCKET") {
+        return PathBuf::from(explicit);
+    }
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let user = PathBuf::from(&runtime).join("rgb-master.sock");
+        if user.exists() {
+            return user;
+        }
+        let nested = PathBuf::from(&runtime)
+            .join("rgb-master")
+            .join("rgb-master.sock");
+        if nested.exists() {
+            return nested;
+        }
+        if !PathBuf::from(DEFAULT_SOCKET_PATH).exists() {
+            return user;
+        }
+    }
+    PathBuf::from(DEFAULT_SOCKET_PATH)
+}
 
 /// JSON-line request from CLI/GUI to rgb-masterd.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,6 +42,10 @@ pub enum DaemonRequest {
     Status,
     #[serde(rename = "devices")]
     Devices,
+    #[serde(rename = "state")]
+    State,
+    #[serde(rename = "list-modes")]
+    ListModes { device: String },
     #[serde(rename = "apply")]
     Apply { profile: String },
     #[serde(rename = "set-color")]
@@ -21,6 +54,31 @@ pub enum DaemonRequest {
         color: String,
         #[serde(default)]
         zone: Option<String>,
+    },
+    #[serde(rename = "set-effect")]
+    SetEffect {
+        device: String,
+        #[serde(default)]
+        zone: Option<String>,
+        mode: String,
+        #[serde(default)]
+        color: Option<String>,
+    },
+    #[serde(rename = "sync-all")]
+    SyncAll { color: String },
+    #[serde(rename = "all-off")]
+    AllOff,
+    #[serde(rename = "all-on")]
+    AllOn,
+    #[serde(rename = "brightness")]
+    Brightness { percent: u8 },
+    #[serde(rename = "list-profiles")]
+    ListProfiles,
+    #[serde(rename = "save-profile")]
+    SaveProfile {
+        name: String,
+        #[serde(default)]
+        profile: Option<Profile>,
     },
     #[serde(rename = "import-lianli")]
     ImportLianLi {
@@ -66,6 +124,30 @@ pub struct DaemonStatus {
     pub backends: Vec<BackendStatus>,
 }
 
+/// Combined snapshot used by the tray and window. Cheap enough to poll.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiState {
+    pub status: DaemonStatus,
+    pub devices: Vec<DiscoveredDevice>,
+    pub profiles: Vec<String>,
+    pub brightness: u8,
+    pub lighting_on: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModesPayload {
+    pub device: String,
+    pub modes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfilesPayload {
+    pub profiles: Vec<String>,
+    pub active_profile: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status")]
 pub enum DaemonResponse {
@@ -97,4 +179,14 @@ pub struct DevicesPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApplyPayload {
     pub report: ApplyReport,
+}
+
+/// Scale an RGB color by a 0–100 brightness percent.
+pub fn scale_color(color: Rgb, percent: u8) -> Rgb {
+    let percent = percent.min(100) as u16;
+    Rgb::new(
+        ((color.r as u16 * percent) / 100) as u8,
+        ((color.g as u16 * percent) / 100) as u8,
+        ((color.b as u16 * percent) / 100) as u8,
+    )
 }
