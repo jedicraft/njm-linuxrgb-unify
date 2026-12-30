@@ -1,11 +1,13 @@
 use crate::config::DaemonConfig;
+use crate::openrgb_launch::gui_without_sdk_reason;
+use rgb_core::backend::BackendAvailability;
 use rgb_core::color::Rgb;
 use rgb_core::device::{BackendKind, DeviceMatch};
 use rgb_core::effect::{DeviceSetting, Effect, ZoneSetting};
 use rgb_core::engine::Engine;
 use rgb_core::import_lianli::import_lianli_config;
 use rgb_core::import_openrgb::{import_openrgb_orp, snapshot_to_profile};
-use rgb_core::ipc::{DaemonRequest, DaemonResponse, DaemonStatus};
+use rgb_core::ipc::{BackendStatus, DaemonRequest, DaemonResponse, DaemonStatus};
 use rgb_core::ownership::OwnershipTable;
 use rgb_core::profile::Profile;
 use rgb_core::store::ProfileStore;
@@ -13,6 +15,7 @@ use rgb_core::VERSION;
 use rgb_g512::OptionalG512Backend;
 use rgb_lianli::LianLiBackend;
 use rgb_openrgb::{snapshot_live, OpenRgbBackend};
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -22,6 +25,7 @@ pub struct DaemonRuntime {
     pub engine: Engine,
     pub store: ProfileStore,
     pub active_profile: Option<String>,
+    applied_backends: HashSet<BackendKind>,
 }
 
 impl DaemonRuntime {
@@ -33,12 +37,9 @@ impl DaemonRuntime {
             config.openrgb_port,
             ownership,
         )));
-        let lianli = LianLiBackend::new(config.lianli_socket.clone())
-            .with_openrgb_fallback(config.lianli_openrgb_fallback, config.lianli_openrgb_port);
+        let lianli = LianLiBackend::new(config.lianli_socket.clone());
         engine.register_backend(Box::new(lianli));
-        engine.register_lcd(Box::new(
-            LianLiBackend::new(config.lianli_socket.clone()).with_openrgb_fallback(false, 6743),
-        ));
+        engine.register_lcd(Box::new(LianLiBackend::new(config.lianli_socket.clone())));
         engine.register_backend(Box::new(OptionalG512Backend::probe()));
         let store = ProfileStore::new(config.profile_dir.clone());
         Self {
@@ -46,6 +47,7 @@ impl DaemonRuntime {
             engine,
             store,
             active_profile: None,
+            applied_backends: HashSet::new(),
         }
     }
 
@@ -53,6 +55,10 @@ impl DaemonRuntime {
         let profile = self.store.load(name)?;
         let report = self.engine.apply_profile(&profile)?;
         self.active_profile = Some(name.to_string());
+        self.applied_backends = [BackendKind::OpenRgb, BackendKind::LianLi, BackendKind::G512]
+            .into_iter()
+            .filter(|kind| self.engine.backend_available(*kind))
+            .collect();
         Ok(report)
     }
 
@@ -65,19 +71,35 @@ impl DaemonRuntime {
         self.apply_named_profile(&name)
     }
 
+    /// If a backend came up after the profile was first applied, push the
+    /// active profile to that backend only.
+    pub fn apply_late_backends(&mut self) {
+        let Some(name) = self.active_profile.clone() else {
+            return;
+        };
+        let Ok(profile) = self.store.load(&name) else {
+            return;
+        };
+        for kind in [BackendKind::OpenRgb, BackendKind::LianLi, BackendKind::G512] {
+            if self.applied_backends.contains(&kind) {
+                continue;
+            }
+            if !self.engine.backend_available(kind) {
+                continue;
+            }
+            match self.engine.apply_profile_for_backend(&profile, kind) {
+                Ok(report) => {
+                    info!(backend = %kind, failures = report.failure_count(), "applied active profile to late backend");
+                    self.applied_backends.insert(kind);
+                }
+                Err(err) => warn!(backend = %kind, error = %err, "late backend apply failed"),
+            }
+        }
+    }
+
     pub fn handle(&mut self, request: DaemonRequest) -> DaemonResponse {
         match request {
-            DaemonRequest::Status => {
-                let devices = self.engine.discover_all();
-                DaemonResponse::ok(DaemonStatus {
-                    version: VERSION.into(),
-                    active_profile: self.active_profile.clone(),
-                    openrgb_up: self.engine.backend_available(BackendKind::OpenRgb),
-                    lianli_up: self.engine.backend_available(BackendKind::LianLi),
-                    g512_up: self.engine.backend_available(BackendKind::G512),
-                    device_count: devices.len(),
-                })
-            }
+            DaemonRequest::Status => DaemonResponse::ok(self.status()),
             DaemonRequest::Devices => DaemonResponse::ok(self.engine.discover_all()),
             DaemonRequest::Apply { profile } => match self.apply_named_profile(&profile) {
                 Ok(report) => DaemonResponse::ok(report),
@@ -116,7 +138,198 @@ impl DaemonRuntime {
                 Ok(report) => DaemonResponse::ok(report),
                 Err(err) => DaemonResponse::error(err.to_string()),
             },
+            DaemonRequest::Snapshot => match self.snapshot() {
+                Ok(snapshot) => DaemonResponse::ok(snapshot),
+                Err(err) => DaemonResponse::error(err.to_string()),
+            },
+            DaemonRequest::Restore { snapshot } => match self.restore(&snapshot) {
+                Ok(report) => DaemonResponse::ok(report),
+                Err(err) => DaemonResponse::error(err.to_string()),
+            },
         }
+    }
+
+    fn status(&mut self) -> DaemonStatus {
+        let devices = self.engine.discover_all();
+        let openrgb = self.openrgb_availability();
+        let lianli = self.engine.backend_availability(BackendKind::LianLi);
+        let g512 = self.engine.backend_availability(BackendKind::G512);
+        DaemonStatus {
+            version: VERSION.into(),
+            active_profile: self.active_profile.clone(),
+            openrgb_up: openrgb.available,
+            lianli_up: lianli.available,
+            g512_up: g512.available,
+            device_count: devices.len(),
+            backends: vec![
+                backend_status("openrgb", openrgb),
+                backend_status("lianli", lianli),
+                backend_status("g512", g512),
+            ],
+        }
+    }
+
+    fn openrgb_availability(&mut self) -> BackendAvailability {
+        let availability = self.engine.backend_availability(BackendKind::OpenRgb);
+        if availability.available {
+            return availability;
+        }
+        if let Some(reason) =
+            gui_without_sdk_reason(&self.config.openrgb_host, self.config.openrgb_port)
+        {
+            return BackendAvailability::down(reason);
+        }
+        availability
+    }
+
+    fn snapshot(&mut self) -> rgb_core::Result<serde_json::Value> {
+        let devices = self.engine.discover_all();
+        let mut openrgb = Vec::new();
+        if self.engine.backend_available(BackendKind::OpenRgb) {
+            if let Ok(snapshot) = snapshot_live(
+                &self.config.openrgb_host,
+                self.config.openrgb_port,
+                self.engine.ownership(),
+            ) {
+                openrgb = snapshot
+                    .into_iter()
+                    .map(|device| {
+                        serde_json::json!({
+                            "name": device.name,
+                            "serial": device.serial,
+                            "location": device.location,
+                            "active_mode": device.active_mode,
+                            "colors": device.colors,
+                        })
+                    })
+                    .collect();
+            }
+        }
+        let mut lianli = serde_json::Value::Null;
+        if self.engine.backend_available(BackendKind::LianLi) {
+            let mut client = rgb_lianli::LianLiClient::new(&self.config.lianli_socket);
+            if let Ok(config) = client.get_config() {
+                lianli = serde_json::json!({
+                    "rgb": config.get("rgb").cloned().unwrap_or(serde_json::Value::Null),
+                });
+            }
+        }
+        Ok(serde_json::json!({
+            "devices": devices,
+            "openrgb": openrgb,
+            "lianli": lianli,
+            "g512_restore": "G512/G513 firmware does not expose a read-back of the current per-key colors. Pass --restore-g512 with the color you want after the smoke test.",
+        }))
+    }
+
+    fn restore(&mut self, snapshot: &serde_json::Value) -> rgb_core::Result<rgb_core::ApplyReport> {
+        let mut results = Vec::new();
+        if let Some(devices) = snapshot.get("openrgb").and_then(|v| v.as_array()) {
+            for device in devices {
+                let name = device
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("openrgb");
+                let colors: Vec<Rgb> = device
+                    .get("colors")
+                    .and_then(|v| v.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|c| serde_json::from_value::<Rgb>(c.clone()).ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let setting = DeviceSetting {
+                    id: name.to_string(),
+                    name: Some(name.to_string()),
+                    backend: BackendKind::OpenRgb,
+                    match_by: DeviceMatch {
+                        name: Some(name.to_string()),
+                        serial: device
+                            .get("serial")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string()),
+                        location: device
+                            .get("location")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string()),
+                        ..DeviceMatch::default()
+                    },
+                    zones: Vec::new(),
+                    effect: Some(restore_openrgb_effect(device, &colors)),
+                    lcd: None,
+                };
+                results.push(self.engine.apply_device_setting(&setting));
+            }
+        }
+        if let Some(rgb) = snapshot.get("lianli").and_then(|v| v.get("rgb")) {
+            if let Some(devices) = rgb.get("devices").and_then(|v| v.as_array()) {
+                for device in devices {
+                    let id = device
+                        .get("device_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("usb:0416:7395");
+                    let mut zones = Vec::new();
+                    if let Some(zone_list) = device.get("zones").and_then(|v| v.as_array()) {
+                        for zone in zone_list {
+                            let index =
+                                zone.get("zone_index").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+                            let effect = zone.get("effect");
+                            let mode = effect
+                                .and_then(|e| e.get("mode"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Static");
+                            let color = effect
+                                .and_then(|e| e.get("colors"))
+                                .and_then(|v| v.as_array())
+                                .and_then(|c| c.first())
+                                .and_then(|c| c.as_array())
+                                .map(|arr| {
+                                    Rgb::new(
+                                        arr.first().and_then(|v| v.as_u64()).unwrap_or(0) as u8,
+                                        arr.get(1).and_then(|v| v.as_u64()).unwrap_or(0) as u8,
+                                        arr.get(2).and_then(|v| v.as_u64()).unwrap_or(0) as u8,
+                                    )
+                                })
+                                .unwrap_or(Rgb::DEFAULT_PURPLE);
+                            zones.push(ZoneSetting {
+                                name: format!("Zone {index}"),
+                                index: Some(index),
+                                effect: Effect::Mode {
+                                    name: mode.to_string(),
+                                    color: Some(color),
+                                    speed: None,
+                                    brightness: None,
+                                },
+                            });
+                        }
+                    }
+                    let setting = DeviceSetting {
+                        id: id.to_string(),
+                        name: Some("Lian Li Galahad II LCD".into()),
+                        backend: BackendKind::LianLi,
+                        match_by: DeviceMatch {
+                            serial: Some(id.to_string()),
+                            vid: Some("0416".into()),
+                            pid: Some("7395".into()),
+                            ..DeviceMatch::default()
+                        },
+                        zones,
+                        effect: None,
+                        lcd: None,
+                    };
+                    results.push(self.engine.apply_device_setting(&setting));
+                }
+            }
+        }
+        Ok(rgb_core::ApplyReport {
+            profile: "restore".into(),
+            results,
+        })
     }
 
     fn import_openrgb(&mut self, path: Option<String>, save_as: Option<String>) -> DaemonResponse {
@@ -157,18 +370,37 @@ impl DaemonRuntime {
         zone: Option<&str>,
     ) -> rgb_core::Result<rgb_core::engine::DeviceApplyResult> {
         let rgb = Rgb::from_hex(color)?;
-        let owner = self
-            .engine
-            .ownership()
-            .owner_of(&rgb_core::DeviceId::new(device))
+        let discovered = self.engine.discover_all();
+        let matched = discovered.iter().find(|d| {
+            d.id.as_str() == device
+                || d.name.eq_ignore_ascii_case(device)
+                || d.serial.as_deref() == Some(device)
+                || d.location.as_deref() == Some(device)
+        });
+        let owner = matched
+            .map(|d| d.backend)
+            .or_else(|| {
+                self.engine
+                    .ownership()
+                    .owner_of(&rgb_core::DeviceId::new(device))
+            })
             .unwrap_or(BackendKind::OpenRgb);
         let setting = DeviceSetting {
-            id: device.to_string(),
-            name: Some(device.to_string()),
+            id: matched
+                .map(|d| d.id.to_string())
+                .unwrap_or_else(|| device.to_string()),
+            name: matched
+                .map(|d| d.name.clone())
+                .or_else(|| Some(device.to_string())),
             backend: owner,
             match_by: DeviceMatch {
-                serial: Some(device.to_string()),
-                name: Some(device.to_string()),
+                serial: matched
+                    .and_then(|d| d.serial.clone())
+                    .or_else(|| Some(device.to_string())),
+                name: matched
+                    .map(|d| d.name.clone())
+                    .or_else(|| Some(device.to_string())),
+                location: matched.and_then(|d| d.location.clone()),
                 ..DeviceMatch::default()
             },
             zones: vec![ZoneSetting {
@@ -183,29 +415,57 @@ impl DaemonRuntime {
     }
 }
 
-pub async fn wait_for_backends(runtime: Arc<Mutex<DaemonRuntime>>, timeout_secs: u64) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    loop {
-        let (openrgb, lianli, g512) = {
-            let mut rt = runtime.lock().await;
-            (
-                rt.engine.backend_available(BackendKind::OpenRgb),
-                rt.engine.backend_available(BackendKind::LianLi),
-                rt.engine.backend_available(BackendKind::G512),
-            )
+fn restore_openrgb_effect(device: &serde_json::Value, colors: &[Rgb]) -> Effect {
+    let fill = colors.first().copied().unwrap_or(Rgb::DEFAULT_PURPLE);
+    let mixed = colors.windows(2).any(|pair| pair[0] != pair[1]);
+    if mixed {
+        let mut map = std::collections::BTreeMap::new();
+        for (idx, color) in colors.iter().enumerate() {
+            map.insert(idx.to_string(), *color);
+        }
+        return Effect::Direct {
+            colors: map,
+            fill: Some(fill),
         };
-        if openrgb && lianli && g512 {
-            info!("all lighting backends are available");
-            return;
+    }
+    let mode = device
+        .get("active_mode")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Static");
+    if mode.eq_ignore_ascii_case("Direct") || mode.eq_ignore_ascii_case("Custom") {
+        return Effect::Direct {
+            colors: std::collections::BTreeMap::new(),
+            fill: Some(fill),
+        };
+    }
+    if mode.eq_ignore_ascii_case("Static") {
+        return Effect::Static { color: fill };
+    }
+    Effect::Mode {
+        name: mode.to_string(),
+        color: Some(fill),
+        speed: None,
+        brightness: None,
+    }
+}
+
+fn backend_status(name: &str, availability: BackendAvailability) -> BackendStatus {
+    BackendStatus {
+        name: name.into(),
+        available: availability.available,
+        reason: availability.reason,
+    }
+}
+
+pub async fn watch_backends(runtime: Arc<Mutex<DaemonRuntime>>) {
+    loop {
+        {
+            let mut rt = runtime.lock().await;
+            rt.apply_late_backends();
         }
-        if std::time::Instant::now() >= deadline {
-            warn!(
-                openrgb,
-                lianli, g512, "startup retry window elapsed; continuing with available backends"
-            );
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
 }
 
@@ -221,6 +481,16 @@ pub fn load_startup_profile(runtime: &mut DaemonRuntime) {
                     failures = report.failure_count(),
                     "startup profile applied with partial failures"
                 );
+                for result in &report.results {
+                    if !result.ok {
+                        warn!(
+                            device = %result.device_id,
+                            backend = %result.backend,
+                            reason = %result.message,
+                            "device apply failed"
+                        );
+                    }
+                }
             }
         }
         Err(err) => warn!(profile = %name, error = %err, "startup profile not applied"),

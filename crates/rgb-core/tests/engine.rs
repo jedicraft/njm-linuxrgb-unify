@@ -122,6 +122,7 @@ fn engine_dispatches_each_device_to_its_single_owner() {
     let mut aio = static_device("aio", BackendKind::LianLi);
     aio.lcd = Some(LcdSetting {
         brightness: Some(80),
+        media_path: Some("media/loop.mp4".into()),
         media_type: Some("video".into()),
         fps: Some(30.0),
         ..LcdSetting::default()
@@ -225,6 +226,32 @@ fn sample_profile_lists_eight_devices() {
     let profile: Profile = toml::from_str(raw).unwrap();
     profile.validate().unwrap();
     assert_eq!(profile.devices.len(), 8);
+    assert!(!raw.contains("/dev/i2c-"));
+    let galahad = profile.devices.get("galahad").unwrap();
+    assert!(galahad.lcd.is_none());
+    let dram = profile.devices.get("dram-70").unwrap();
+    assert_eq!(dram.match_by.i2c_address.as_deref(), Some("0x70"));
+}
+
+#[test]
+fn dram_match_uses_i2c_address_not_bus_number() {
+    use rgb_core::device::{BackendKind, DeviceId, DiscoveredDevice};
+    let criteria = DeviceMatch {
+        name: Some("ENE DRAM".into()),
+        i2c_address: Some("0x70".into()),
+        ..DeviceMatch::default()
+    };
+    let device = DiscoveredDevice {
+        id: DeviceId::new("openrgb:ENE DRAM:I2C: /dev/i2c-9, address 0x70"),
+        name: "ENE DRAM".into(),
+        backend: BackendKind::OpenRgb,
+        vendor: None,
+        serial: None,
+        location: Some("I2C: /dev/i2c-9, address 0x70".into()),
+        zones: vec![],
+        led_count: 8,
+    };
+    assert!(criteria.matches_discovered(&device));
 }
 
 // Silence unused import if BTreeMap is only needed by DeviceSetting internals.

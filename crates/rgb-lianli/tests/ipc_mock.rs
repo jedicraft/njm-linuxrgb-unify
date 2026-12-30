@@ -123,8 +123,56 @@ fn handle(request: &IpcRequest, recorded: &Arc<Mutex<Recorded>>) -> IpcResponse 
             recorded.lock().unwrap().methods.push("SetRgbDirect".into());
             IpcResponse::Ok { data: json!(null) }
         }
-        IpcRequest::SetLcdMedia { .. } => {
-            recorded.lock().unwrap().methods.push("SetLcdMedia".into());
+        IpcRequest::GetConfig => {
+            recorded.lock().unwrap().methods.push("GetConfig".into());
+            IpcResponse::Ok {
+                data: json!({
+                    "lcds": [{
+                        "index": null,
+                        "serial": "hid:0416:7395:1-10.1",
+                        "type": "video",
+                        "path": "/var/lib/lianli/media/loop.mp4",
+                        "fps": 30.0,
+                        "rgb": [90, 35, 120],
+                        "orientation": 0.0
+                    }],
+                    "aio": {
+                        "hid:0416:7395:1-10.1": { "brightness": 46 }
+                    },
+                    "rgb": {
+                        "devices": [{
+                            "device_id": "hid:0416:7395:1-10.1",
+                            "zones": [
+                                {"zone_index": 0, "effect": {"mode": "Static", "colors": [[1,2,3]], "speed": 2, "brightness": 4, "direction": "Clockwise", "scope": "All", "disabled": false}},
+                                {"zone_index": 1, "effect": {"mode": "Static", "colors": [[1,2,3]], "speed": 2, "brightness": 4, "direction": "Clockwise", "scope": "All", "disabled": false}}
+                            ]
+                        }]
+                    }
+                }),
+            }
+        }
+        IpcRequest::GetRgbCapabilities => {
+            recorded
+                .lock()
+                .unwrap()
+                .methods
+                .push("GetRgbCapabilities".into());
+            IpcResponse::Ok {
+                data: json!([{
+                    "device_id": "hid:0416:7395:1-10.1",
+                    "device_name": "Galahad II Vision AIO",
+                    "supported_modes": ["Off","Static","Rainbow","RainbowMorph","Breathing","Runway","Meteor"],
+                    "supports_direct": false,
+                    "zones": [{"name":"Pump Head","led_count":12},{"name":"Fans","led_count":24}]
+                }]),
+            }
+        }
+        IpcRequest::SetLcdMedia { device_id, .. } => {
+            recorded
+                .lock()
+                .unwrap()
+                .methods
+                .push(format!("SetLcdMedia:{device_id}"));
             IpcResponse::Ok { data: json!(null) }
         }
         IpcRequest::SetLcdBrightness { brightness, .. } => {
@@ -193,7 +241,7 @@ fn backend_applies_rgb_and_lcd_over_unix_socket() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("lianli.sock");
     let recorded = spawn_mock(socket.clone());
-    let mut backend = LianLiBackend::new(&socket).with_openrgb_fallback(false, 6743);
+    let mut backend = LianLiBackend::new(&socket);
 
     let devices = backend.discover().unwrap();
     assert_eq!(devices.len(), 1);
@@ -237,7 +285,7 @@ fn backend_applies_rgb_and_lcd_over_unix_socket() {
                 media_type: Some("video".into()),
                 media_path: Some("/var/lib/lianli/media/loop.mp4".into()),
                 fps: Some(30.0),
-                overlay_color: Some(Rgb::DEFAULT_PURPLE),
+                overlay_color: Some(Rgb::new(1, 2, 3)),
                 serial: Some("hid:0416:7395:1-10.1".into()),
                 ..LcdSetting::default()
             },
@@ -246,8 +294,44 @@ fn backend_applies_rgb_and_lcd_over_unix_socket() {
 
     let rec = recorded.lock().unwrap();
     assert!(rec.methods.iter().filter(|m| *m == "SetRgbEffect").count() >= 2);
-    assert!(rec.methods.iter().any(|m| m == "SetLcdMedia"));
+    assert!(rec
+        .methods
+        .iter()
+        .any(|m| m == "SetLcdMedia:serial:hid:0416:7395:1-10.1"));
     assert!(rec.methods.iter().any(|m| m == "SetLcdBrightness:80"));
+}
+
+#[test]
+fn unset_lcd_fields_write_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lianli.sock");
+    let recorded = spawn_mock(socket.clone());
+    let mut backend = LianLiBackend::new(&socket);
+    backend
+        .apply_lcd("hid:0416:7395:1-10.1", &LcdSetting::default())
+        .unwrap();
+    let rec = recorded.lock().unwrap();
+    assert!(!rec.methods.iter().any(|m| m.starts_with("SetLcdMedia")));
+    assert!(!rec.methods.iter().any(|m| m.starts_with("SetLcdBrightness")));
+}
+
+#[test]
+fn identical_brightness_is_not_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lianli.sock");
+    let recorded = spawn_mock(socket.clone());
+    let mut backend = LianLiBackend::new(&socket);
+    backend
+        .apply_lcd(
+            "hid:0416:7395:1-10.1",
+            &LcdSetting {
+                brightness: Some(46),
+                ..LcdSetting::default()
+            },
+        )
+        .unwrap();
+    let rec = recorded.lock().unwrap();
+    assert!(!rec.methods.iter().any(|m| m.starts_with("SetLcdBrightness")));
 }
 
 #[test]

@@ -61,6 +61,20 @@ impl LianLiClient {
         }
     }
 
+    pub fn get_rgb_capabilities(&mut self) -> Result<Vec<crate::protocol::RgbDeviceCapabilities>> {
+        match self.call(IpcRequest::GetRgbCapabilities)? {
+            IpcResponse::Ok { data } => Ok(serde_json::from_value(data)?),
+            IpcResponse::Error { message } => Err(LianLiError::Daemon(message)),
+        }
+    }
+
+    pub fn get_telemetry(&mut self) -> Result<serde_json::Value> {
+        match self.call(IpcRequest::GetTelemetry)? {
+            IpcResponse::Ok { data } => Ok(data),
+            IpcResponse::Error { message } => Err(LianLiError::Daemon(message)),
+        }
+    }
+
     pub fn set_rgb_effect(&mut self, device_id: &str, zone: u8, effect: RgbEffect) -> Result<()> {
         self.guarded(IpcRequest::SetRgbEffect {
             device_id: device_id.to_string(),

@@ -10,9 +10,10 @@ Restart=on-failure
 RestartSec=2
 RuntimeDirectory=rgb-master
 RuntimeDirectoryMode=0755
-# Root is required for hidraw/I2C and the system lianli-daemon socket.
-User=root
-Group=root
+# Hardware nodes used here are reachable without root when udev/uaccess grants
+# the logged-in user hidraw, I2C, and the lianli-daemon socket. Prefer the
+# user unit in deploy/rgb-master.user.service so OpenRGB keeps the user's
+# sizes.ors and detector settings.
 
 [Install]
 WantedBy=multi-user.target

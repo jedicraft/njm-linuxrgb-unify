@@ -386,7 +386,7 @@ mod tests {
             OpenRgbSnapshotDevice {
                 name: "ASUS ROG MAXIMUS Z790 DARK HERO".into(),
                 vendor: "ASUS".into(),
-                serial: "9876543210".into(),
+                serial: "BOARD".into(),
                 location: "HID: /dev/hidraw6".into(),
                 active_mode: "Static".into(),
                 colors: vec![Rgb::DEFAULT_PURPLE; 5],
@@ -398,7 +398,7 @@ mod tests {
             OpenRgbSnapshotDevice {
                 name: "Logitech G513 RGB".into(),
                 vendor: "Logitech".into(),
-                serial: "0C76315F3931".into(),
+                serial: "KEYBOARD".into(),
                 location: "HID: /dev/hidraw14".into(),
                 active_mode: "Static".into(),
                 colors: vec![Rgb::WHITE],

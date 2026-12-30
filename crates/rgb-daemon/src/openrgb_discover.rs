@@ -149,10 +149,14 @@ fn is_usable_executable(path: &Path) -> bool {
     if !meta.is_file() {
         return false;
     }
+    // NTFS and other mounts that ignore Unix mode bits often present every
+    // file as executable or as 0777. Treat a readable regular file as usable
+    // when the execute bit cannot be trusted; still skip empty placeholders.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        let mode = meta.permissions().mode();
+        mode & 0o111 != 0 || meta.len() > 0
     }
     #[cfg(not(unix))]
     {

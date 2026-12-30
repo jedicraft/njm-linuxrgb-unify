@@ -1,12 +1,14 @@
 use crate::client::OpenRgbClient;
 use crate::error::OpenRgbError;
-use crate::protocol::OpenRgbController;
-use rgb_core::backend::LightingBackend;
+use crate::protocol::{OpenRgbController, OpenRgbMode};
+use rgb_core::backend::{BackendAvailability, LightingBackend};
 use rgb_core::color::Rgb;
 use rgb_core::device::{BackendKind, DeviceId, DeviceMatch, DiscoveredDevice, ZoneInfo};
 use rgb_core::effect::{DeviceSetting, Effect};
 use rgb_core::ownership::OwnershipTable;
 use rgb_core::{CoreError, Result};
+use std::thread;
+use std::time::Duration;
 use tracing::{debug, warn};
 
 /// OpenRGB SDK backend. Devices owned by G512 or Lian Li are excluded.
@@ -45,15 +47,23 @@ impl OpenRgbBackend {
     }
 
     fn refresh(&mut self) -> Result<()> {
-        let controllers = {
-            let client = self.connect()?;
-            client.list_controllers().map_err(map_err)?
+        let controllers = match self.list_controllers_once() {
+            Ok(controllers) => controllers,
+            Err(_) => {
+                self.client = None;
+                self.list_controllers_once()?
+            }
         };
         self.cache = controllers
             .into_iter()
             .filter(|c| !self.should_skip(c))
             .collect();
         Ok(())
+    }
+
+    fn list_controllers_once(&mut self) -> Result<Vec<crate::protocol::OpenRgbController>> {
+        let client = self.connect()?;
+        client.list_controllers().map_err(map_err)
     }
 
     fn should_skip(&self, controller: &OpenRgbController) -> bool {
@@ -72,16 +82,20 @@ impl OpenRgbBackend {
                 return true;
             }
             setting.match_by.matches_discovered(&to_discovered(c))
-                || setting
-                    .name
-                    .as_ref()
-                    .map(|n| c.name.eq_ignore_ascii_case(n) || c.name.contains(n))
-                    .unwrap_or(false)
+                || (setting.match_by.name.is_none()
+                    && setting.match_by.serial.is_none()
+                    && setting.match_by.location.is_none()
+                    && setting.match_by.i2c_address.is_none()
+                    && setting
+                        .name
+                        .as_ref()
+                        .map(|n| c.name.eq_ignore_ascii_case(n) || c.name.contains(n))
+                        .unwrap_or(false))
                 || setting
                     .match_by
                     .serial
                     .as_ref()
-                    .map(|s| c.serial == *s)
+                    .map(|s| c.serial.trim() == s.trim())
                     .unwrap_or(false)
         })
     }
@@ -108,16 +122,19 @@ impl LightingBackend for OpenRgbBackend {
         apply_to_controller(self, &controller, setting)
     }
 
-    fn is_available(&mut self) -> bool {
+    fn availability(&mut self) -> BackendAvailability {
         match OpenRgbClient::connect(format!("{}:{}", self.host, self.port)) {
             Ok(client) => {
                 self.client = Some(client);
-                true
+                BackendAvailability::up()
             }
             Err(err) => {
                 debug!(error = %err, "OpenRGB SDK not reachable");
                 self.client = None;
-                false
+                BackendAvailability::down(format!(
+                    "OpenRGB SDK is not listening on {}:{} ({err}). OpenRGB 1.0rc2 starts the SDK server only with --server or when the GUI SDK Server is enabled.",
+                    self.host, self.port
+                ))
             }
         }
     }
@@ -129,14 +146,13 @@ fn apply_to_controller(
     setting: &DeviceSetting,
 ) -> Result<()> {
     let effect = setting.fallback_effect();
-    match effect {
-        Effect::Off => set_named_mode(backend, controller, &["Off"], Rgb::BLACK, false),
+    let applied = match effect {
+        Effect::Off => apply_named_mode(backend, controller, &["Off"], Rgb::BLACK, None)?,
         Effect::Static { color } => {
-            set_named_mode(backend, controller, &["Static", "Direct"], color, true)
+            apply_named_mode(backend, controller, &["Static", "Direct"], color, None)?
         }
         Effect::Direct { fill, colors } => {
             let fill = fill.unwrap_or(Rgb::DEFAULT_PURPLE);
-            set_named_mode(backend, controller, &["Direct", "Static"], fill, true)?;
             let mut led_colors =
                 vec![fill; controller.leds.len().max(controller.colors.len()).max(1)];
             for (key, color) in colors {
@@ -146,95 +162,272 @@ fn apply_to_controller(
                     }
                 }
             }
-            backend
-                .connect()
-                .map_err(|e| CoreError::msg(e.to_string()))?
-                .set_custom_mode(controller.index)
-                .map_err(map_core)?;
-            backend
-                .connect()
-                .map_err(|e| CoreError::msg(e.to_string()))?
-                .update_leds(controller.index, &led_colors)
-                .map_err(map_core)?;
-            Ok(())
+            apply_direct(backend, controller, fill, &led_colors)?
         }
         Effect::Breathing { color, .. } => {
-            set_named_mode(backend, controller, &["Breathing", "Static"], color, true)
+            apply_named_mode(backend, controller, &["Breathing", "Static"], color, None)?
         }
-        Effect::Cycle { .. } => set_named_mode(
+        Effect::Cycle { .. } => apply_named_mode(
             backend,
             controller,
             &["Spectrum Cycle", "Rainbow", "Color Cycle", "Static"],
             Rgb::DEFAULT_PURPLE,
-            false,
-        ),
-        Effect::Mode { name, color, .. } => set_named_mode(
+            None,
+        )?,
+        Effect::Mode { name, color, .. } => apply_named_mode(
             backend,
             controller,
             &[&name, "Static"],
             color.unwrap_or(Rgb::DEFAULT_PURPLE),
-            color.is_some(),
-        ),
-    }?;
+            None,
+        )?,
+    };
 
-    for zone in &setting.zones {
-        if let Some(color) = zone.effect.primary_color() {
-            if let Some(index) = zone.index {
-                if let Some(info) = controller.zones.get(index as usize) {
-                    let colors = vec![color; info.leds_count.max(1) as usize];
-                    if let Err(err) = backend
-                        .connect()
-                        .map_err(|e| CoreError::msg(e.to_string()))?
-                        .update_zone_leds(controller.index, u32::from(index), &colors)
-                    {
-                        warn!(zone = %zone.name, error = %err, "zone LED update failed");
+    // Zone LED packets become DeviceUpdateLEDs on some controllers (Razer
+    // custom-frame + custom-mode). Only send them when the active mode is
+    // actually per-LED.
+    if applied.per_led {
+        for zone in &setting.zones {
+            if let Some(color) = zone.effect.primary_color() {
+                if let Some(index) = zone.index {
+                    if let Some(info) = controller.zones.get(index as usize) {
+                        let colors = vec![color; info.leds_count.max(1) as usize];
+                        if let Err(err) = backend
+                            .connect()
+                            .map_err(|e| CoreError::msg(e.to_string()))?
+                            .update_zone_leds(controller.index, u32::from(index), &colors)
+                        {
+                            warn!(zone = %zone.name, error = %err, "zone LED update failed");
+                        }
                     }
                 }
             }
         }
     }
-    Ok(())
+    verify_write(backend, controller, &applied)
 }
 
-fn set_named_mode(
+struct AppliedWrite {
+    mode_name: String,
+    color: Option<Rgb>,
+    led_colors: Option<Vec<Rgb>>,
+    per_led: bool,
+}
+
+fn apply_named_mode(
     backend: &mut OpenRgbBackend,
     controller: &OpenRgbController,
     names: &[&str],
     color: Rgb,
-    apply_leds: bool,
-) -> Result<()> {
-    let (idx, mode) = controller
+    led_colors: Option<&[Rgb]>,
+) -> Result<AppliedWrite> {
+    let (idx, mode) = pick_mode(controller, names)?;
+    if mode.uses_per_led_colors() && !mode.uses_mode_specific_colors() {
+        let count = controller.leds.len().max(controller.colors.len()).max(1);
+        let colors = led_colors
+            .map(|c| c.to_vec())
+            .unwrap_or_else(|| vec![color; count]);
+        apply_per_led_mode(backend, controller, idx, mode, color, &colors)
+    } else {
+        apply_mode_specific(backend, controller, idx, mode, color)
+    }
+}
+
+fn apply_direct(
+    backend: &mut OpenRgbBackend,
+    controller: &OpenRgbController,
+    fill: Rgb,
+    led_colors: &[Rgb],
+) -> Result<AppliedWrite> {
+    if let Some((idx, mode)) = controller
+        .find_mode(&["Direct", "Custom"])
+        .or_else(|| controller.find_per_led_mode())
+    {
+        return apply_per_led_mode(backend, controller, idx, mode, fill, led_colors);
+    }
+    apply_named_mode(
+        backend,
+        controller,
+        &["Static", "Direct"],
+        fill,
+        Some(led_colors),
+    )
+}
+
+fn pick_mode<'a>(
+    controller: &'a OpenRgbController,
+    names: &[&str],
+) -> Result<(usize, &'a OpenRgbMode)> {
+    controller
         .find_mode(names)
         .or_else(|| controller.modes.first().map(|m| (0, m)))
-        .ok_or_else(|| CoreError::msg(format!("no modes on {}", controller.name)))?;
-    let mut mode = mode.clone();
-    if !mode.colors.is_empty() || mode.colors_max > 0 {
-        mode.colors = vec![color];
+        .ok_or_else(|| CoreError::msg(format!("no modes on {}", controller.name)))
+}
+
+fn apply_mode_specific(
+    backend: &mut OpenRgbBackend,
+    controller: &OpenRgbController,
+    idx: usize,
+    mode: &OpenRgbMode,
+    color: Rgb,
+) -> Result<AppliedWrite> {
+    let prepared = prepare_mode(mode, Some(color));
+    backend
+        .connect()
+        .map_err(|e| CoreError::msg(e.to_string()))?
+        .update_mode(controller.index, idx as i32, &prepared)
+        .map_err(map_core)?;
+    let mode_specific = prepared.uses_mode_specific_colors();
+    Ok(AppliedWrite {
+        mode_name: prepared.name,
+        color: mode_specific.then_some(color),
+        led_colors: None,
+        per_led: false,
+    })
+}
+
+fn apply_per_led_mode(
+    backend: &mut OpenRgbBackend,
+    controller: &OpenRgbController,
+    idx: usize,
+    mode: &OpenRgbMode,
+    color: Rgb,
+    led_colors: &[Rgb],
+) -> Result<AppliedWrite> {
+    let prepared = prepare_mode(mode, Some(color));
+    backend
+        .connect()
+        .map_err(|e| CoreError::msg(e.to_string()))?
+        .update_mode(controller.index, idx as i32, &prepared)
+        .map_err(map_core)?;
+    // SetCustomMode switches OpenRGB to Direct/Custom. Only do that when the
+    // selected mode is already the per-LED Direct/Custom path. Named per-LED
+    // modes such as ENE "Static" take UpdateLEDs without a custom-mode switch.
+    if mode.name.eq_ignore_ascii_case("Direct") || mode.name.eq_ignore_ascii_case("Custom") {
+        backend
+            .connect()
+            .map_err(|e| CoreError::msg(e.to_string()))?
+            .set_custom_mode(controller.index)
+            .map_err(map_core)?;
     }
     backend
         .connect()
         .map_err(|e| CoreError::msg(e.to_string()))?
-        .update_mode(controller.index, idx as i32, &mode)
+        .update_leds(controller.index, led_colors)
         .map_err(map_core)?;
-    if apply_leds {
-        let count = controller.leds.len().max(controller.colors.len()).max(1);
-        let colors = vec![color; count];
-        let _ = backend
-            .connect()
-            .map_err(|e| CoreError::msg(e.to_string()))?
-            .set_custom_mode(controller.index);
-        backend
-            .connect()
-            .map_err(|e| CoreError::msg(e.to_string()))?
-            .update_leds(controller.index, &colors)
-            .map_err(map_core)?;
+    Ok(AppliedWrite {
+        mode_name: prepared.name,
+        color: Some(color),
+        led_colors: Some(led_colors.to_vec()),
+        per_led: true,
+    })
+}
+
+fn prepare_mode(mode: &OpenRgbMode, color: Option<Rgb>) -> OpenRgbMode {
+    let mut prepared = mode.clone();
+    if let Some(color) = color {
+        if prepared.uses_mode_specific_colors()
+            || !prepared.colors.is_empty()
+            || prepared.colors_max > 0
+        {
+            let count = prepared.colors_max.max(1) as usize;
+            let want = prepared.colors_min.max(1) as usize;
+            prepared.colors = vec![color; want.min(count).max(1)];
+        }
     }
-    Ok(())
+    if prepared.has_brightness() {
+        if prepared.brightness_max > 0 && prepared.brightness > prepared.brightness_max {
+            prepared.brightness = prepared.brightness_max;
+        }
+        if prepared.brightness < prepared.brightness_min {
+            prepared.brightness = prepared.brightness_min;
+        }
+        // A parsed brightness of 0 turns the device dark and can look like a
+        // wedged controller. Keep a visible level unless the caller asked Off.
+        if prepared.brightness == 0
+            && color.map(|c| c != Rgb::BLACK).unwrap_or(true)
+            && prepared.brightness_max > 0
+        {
+            prepared.brightness = prepared.brightness_max;
+        }
+    }
+    prepared
+}
+
+fn verify_write(
+    backend: &mut OpenRgbBackend,
+    controller: &OpenRgbController,
+    applied: &AppliedWrite,
+) -> Result<()> {
+    let mut last = None;
+    for _ in 0..8 {
+        thread::sleep(Duration::from_millis(25));
+        let live = backend
+            .connect()
+            .map_err(|e| CoreError::msg(e.to_string()))?
+            .controller_data(controller.index)
+            .map_err(map_core)?;
+        last = Some(live.clone());
+        if write_matches(&live, applied) {
+            return Ok(());
+        }
+    }
+    let live = last.unwrap_or_else(|| controller.clone());
+    let live_mode = live
+        .modes
+        .get(live.active_mode.max(0) as usize)
+        .map(|m| m.name.as_str())
+        .unwrap_or("?");
+    Err(CoreError::msg(format!(
+        "OpenRGB read-back mismatch on {}: wanted mode {}{}, OpenRGB reports mode {} colors {:?}",
+        controller.name,
+        applied.mode_name,
+        applied
+            .color
+            .map(|c| format!(" {}", c.to_hex()))
+            .unwrap_or_default(),
+        live_mode,
+        live.colors
+    )))
+}
+
+fn write_matches(live: &OpenRgbController, applied: &AppliedWrite) -> bool {
+    let live_mode = live
+        .modes
+        .get(live.active_mode.max(0) as usize)
+        .map(|m| m.name.as_str())
+        .unwrap_or("");
+    if !live_mode.eq_ignore_ascii_case(&applied.mode_name) {
+        return false;
+    }
+    if let Some(expected) = &applied.led_colors {
+        if live.colors.len() < expected.len() {
+            return false;
+        }
+        return live
+            .colors
+            .iter()
+            .zip(expected.iter())
+            .all(|(got, want)| got == want);
+    }
+    if let Some(color) = applied.color {
+        if let Some(mode) = live.modes.get(live.active_mode.max(0) as usize) {
+            if mode.uses_mode_specific_colors() {
+                return mode.colors.first().copied() == Some(color);
+            }
+        }
+        return live.colors.first().copied() == Some(color) || live.colors.is_empty();
+    }
+    true
 }
 
 pub fn controller_id(controller: &OpenRgbController) -> DeviceId {
-    if !controller.serial.is_empty() {
-        DeviceId::new(format!("openrgb:{}:{}", controller.name, controller.serial))
+    if !controller.serial.trim().is_empty() {
+        DeviceId::new(format!(
+            "openrgb:{}:{}",
+            controller.name,
+            controller.serial.trim()
+        ))
     } else if !controller.location.is_empty() {
         DeviceId::new(format!(
             "openrgb:{}:{}",
@@ -251,7 +444,7 @@ fn to_discovered(controller: &OpenRgbController) -> DiscoveredDevice {
         name: controller.name.clone(),
         backend: BackendKind::OpenRgb,
         vendor: nonempty(&controller.vendor),
-        serial: nonempty(&controller.serial),
+        serial: nonempty(controller.serial.trim()),
         location: nonempty(&controller.location),
         zones: controller
             .zones
@@ -298,7 +491,7 @@ pub fn snapshot_live(
         .map(|c| rgb_core::import_openrgb::OpenRgbSnapshotDevice {
             name: c.name,
             vendor: c.vendor,
-            serial: c.serial,
+            serial: c.serial.trim().to_string(),
             location: c.location,
             active_mode: c
                 .modes

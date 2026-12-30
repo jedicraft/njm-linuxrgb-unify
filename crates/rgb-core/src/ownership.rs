@@ -26,9 +26,7 @@ impl OwnershipTable {
         table.assign(DeviceId::new("lianli-galahad"), BackendKind::LianLi);
         table.assign(DeviceId::new("usb:0b05:18f3"), BackendKind::OpenRgb);
         table.assign(DeviceId::new("usb:1532:0c02"), BackendKind::OpenRgb);
-        for addr in [0x70, 0x71, 0x72, 0x73] {
-            table.assign(DeviceId::from_i2c("i2c-3", addr), BackendKind::OpenRgb);
-        }
+        table.assign(DeviceId::new("ene-dram"), BackendKind::OpenRgb);
         table
     }
 

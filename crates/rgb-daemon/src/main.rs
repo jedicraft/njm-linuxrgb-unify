@@ -2,8 +2,10 @@ use clap::Parser;
 use rgb_daemon::config::DaemonConfig;
 use rgb_daemon::ipc_server;
 use rgb_daemon::openrgb_discover::{resolve_openrgb, ResolveContext};
-use rgb_daemon::openrgb_launch::{launch_openrgb, openrgb_listening, wait_for_openrgb};
-use rgb_daemon::runtime::{load_startup_profile, wait_for_backends, DaemonRuntime};
+use rgb_daemon::openrgb_launch::{
+    gui_without_sdk_reason, launch_openrgb, openrgb_listening, wait_for_openrgb,
+};
+use rgb_daemon::runtime::{load_startup_profile, watch_backends, DaemonRuntime};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +23,9 @@ struct Args {
     profile_dir: Option<PathBuf>,
     #[arg(long, default_value_t = false)]
     no_openrgb_launch: bool,
+    /// Bind the control socket and skip applying the default profile.
+    #[arg(long, default_value_t = false)]
+    no_apply: bool,
 }
 
 #[tokio::main]
@@ -44,40 +49,54 @@ async fn main() -> anyhow::Result<()> {
         config.manage_openrgb = false;
     }
 
+    let runtime = Arc::new(Mutex::new(DaemonRuntime::new(config.clone())));
+    let socket = config.socket_path.clone();
+    let serve_runtime = runtime.clone();
+    let serve = ipc_server::serve(&socket, serve_runtime);
+
     let mut openrgb_child = None;
     if config.manage_openrgb && !openrgb_listening(&config.openrgb_host, config.openrgb_port) {
-        let resolve_ctx = ResolveContext::from_process(
-            config.openrgb_bin.clone(),
-            config.openrgb_appimage.clone(),
-        );
-        match resolve_openrgb(&resolve_ctx)
-            .and_then(|path| launch_openrgb(&path, config.openrgb_port))
-        {
-            Ok(child) => {
-                openrgb_child = Some(child);
-                wait_for_openrgb(
-                    &config.openrgb_host,
-                    config.openrgb_port,
-                    Duration::from_secs(20),
-                );
-            }
-            Err(err) => {
-                warn!(error = %err, "could not launch OpenRGB; will keep retrying SDK connect")
+        if let Some(reason) = gui_without_sdk_reason(&config.openrgb_host, config.openrgb_port) {
+            warn!("{reason}");
+        } else {
+            let resolve_ctx = ResolveContext::from_process(
+                config.openrgb_bin.clone(),
+                config.openrgb_appimage.clone(),
+            );
+            match resolve_openrgb(&resolve_ctx)
+                .and_then(|path| launch_openrgb(&path, config.openrgb_port))
+            {
+                Ok(child) => {
+                    openrgb_child = Some(child);
+                    let host = config.openrgb_host.clone();
+                    let port = config.openrgb_port;
+                    tokio::task::spawn_blocking(move || {
+                        wait_for_openrgb(&host, port, Duration::from_secs(20));
+                    });
+                }
+                Err(err) => {
+                    warn!(error = %err, "could not launch OpenRGB; SDK will stay unavailable until a server appears")
+                }
             }
         }
     }
 
-    let runtime = Arc::new(Mutex::new(DaemonRuntime::new(config.clone())));
-    wait_for_backends(runtime.clone(), config.startup_retry_secs).await;
-    {
-        let mut rt = runtime.lock().await;
-        load_startup_profile(&mut rt);
+    if !args.no_apply {
+        let apply_runtime = runtime.clone();
+        tokio::spawn(async move {
+            // Give backends a brief chance to appear, but never block the socket.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut rt = apply_runtime.lock().await;
+            load_startup_profile(&mut rt);
+        });
+    } else {
+        info!("startup profile apply disabled (--no-apply)");
     }
 
-    let socket = config.socket_path.clone();
-    let serve = ipc_server::serve(&socket, runtime);
+    let watch = watch_backends(runtime.clone());
     tokio::select! {
         result = serve => result?,
+        _ = watch => {}
         _ = tokio::signal::ctrl_c() => {
             info!("shutting down rgb-masterd");
         }

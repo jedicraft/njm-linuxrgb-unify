@@ -13,4 +13,7 @@ pub use protocol::{
     commit_packet, encode_all_keys, encode_key_colors, native_effect_packet, EffectPart,
     NativeEffect,
 };
-pub use transport::{find_keyboards, HidTransport, HidrawTransport, RecordingTransport};
+pub use transport::{
+    descriptor_has_led_reports, find_keyboards, find_keyboards_in, resolve_device_dir, HidTransport,
+    HidrawTransport, RecordingTransport,
+};

@@ -107,6 +107,30 @@ pub struct DeviceSetting {
 /// Profile device keys are stored as strings and converted to [`crate::device::DeviceId`].
 pub type DeviceIdRef = String;
 
+impl LcdSetting {
+    /// True when every LCD field is unset, so applying the profile must not
+    /// write LCD media or brightness.
+    pub fn is_unset(&self) -> bool {
+        self.brightness.is_none()
+            && self.media_type.is_none()
+            && self.media_path.is_none()
+            && self.fps.is_none()
+            && self.theme.is_none()
+            && self.overlay_color.is_none()
+            && self.orientation.is_none()
+            && self.serial.is_none()
+    }
+
+    pub fn wants_media_write(&self) -> bool {
+        self.media_type.is_some()
+            || self.media_path.is_some()
+            || self.fps.is_some()
+            || self.theme.is_some()
+            || self.overlay_color.is_some()
+            || self.orientation.is_some()
+    }
+}
+
 impl DeviceSetting {
     pub fn device_id(&self) -> crate::device::DeviceId {
         crate::device::DeviceId::new(self.id.clone())

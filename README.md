@@ -30,7 +30,7 @@ Principles:
 | Device | Owner | Notes |
 | --- | --- | --- |
 | ASUS ROG MAXIMUS Z790 DARK HERO | OpenRGB | 5 Aura zones |
-| 4x ENE DRAM (`/dev/i2c-3`, `0x70`–`0x73`) | OpenRGB | 8 LEDs each |
+| 4x ENE DRAM (I2C addresses `0x70`–`0x73`) | OpenRGB | 8 LEDs each; matched by address, not bus number |
 | Razer Goliathus Extended Chroma | OpenRGB | 1 strip zone |
 | Logitech G512 (`046d:c33c`, USB string G513) | rgb-g512 | per-key + logo + indicators + media |
 | Lian Li Galahad II LCD (`0416:7395`) | lianli-daemon | pump + 24 fan LEDs, LCD brightness/media |
@@ -51,7 +51,7 @@ Binaries:
 ## Run locally
 
 ```bash
-# Terminal 1
+# Terminal 1 — socket is available immediately; backends that appear later still receive the active profile
 cargo run -p rgb-daemon -- --config deploy/config.toml --profile-dir profiles --socket /tmp/rgb-master.sock --no-openrgb-launch
 
 # Terminal 2
@@ -59,7 +59,20 @@ cargo run -p rgb-cli -- --socket /tmp/rgb-master.sock status
 cargo run -p rgb-cli -- --socket /tmp/rgb-master.sock apply default
 ```
 
-CLI commands: `status`, `devices`, `apply <profile>`, `set-color <device> <#RRGGBB>`, `import-lianli`, `import-openrgb`, `reload`.
+CLI commands: `status`, `devices`, `apply <profile>`, `set-color <device> <#RRGGBB>`, `import-lianli`, `import-openrgb`, `reload`, `smoke`.
+
+## Unprivileged smoke test
+
+This does not install anything system-wide and does not apply the default profile. Build first (`cargo build --workspace`). On NTFS checkouts, run the binaries with `cargo run` rather than relying on `chmod`.
+
+```bash
+cargo build --workspace
+cargo run -p rgb-cli -- --socket /tmp/rgb-master-smoke.sock smoke --restore-g512 '#FFFFFF'
+```
+
+The command reports each backend (including why a backend is down), lists discovered devices, shows `#FF00AA` briefly, then restores OpenRGB and Lian Li lighting from a snapshot. The G512/G513 cannot read back its previous colors, so `--restore-g512` is applied afterwards. LCD media and brightness are left unchanged.
+
+If the OpenRGB GUI is already open without its SDK server, status explains that and rgb-masterd will not start a second OpenRGB process.
 
 ## Profiles
 
@@ -80,7 +93,7 @@ sudo ./deploy/install.sh
 sudo systemctl start rgb-master.service
 ```
 
-The installer is non-destructive: it does not stop `lianli-daemon-system.service`, and it keeps existing files under `/etc/rgb-master`.
+The installer is non-destructive: it does not stop `lianli-daemon-system.service`, and it keeps existing files under `/etc/rgb-master`. Root is not required for lighting control when hidraw, I2C, and the lianli-daemon socket are already accessible to the logged-in user. Prefer `deploy/rgb-master.user.service` so a daemon-started OpenRGB keeps that user's `sizes.ors` and detector settings.
 
 Deployed assets:
 
@@ -90,7 +103,7 @@ Deployed assets:
 
 Uninstall with `sudo ./deploy/uninstall.sh`. Profiles are preserved.
 
-OpenRGB is launched headless (`--server --server-port 6742`) from an auto-discovered binary or AppImage. Discovery checks `PATH`, standard system locations, then `OpenRGB*.AppImage` under `$HOME/Applications`, `/opt`, and `/home/*/Applications` when the daemon runs as root. Override with `openrgb_bin`, `openrgb_appimage`, or `RGB_MASTER_OPENRGB_BIN`. Temporary `/tmp/.mount_OpenRG*` paths are rejected.
+OpenRGB is launched headless (`--server --server-port 6742 --config <user OpenRGB dir>`) from an auto-discovered binary or AppImage only when no OpenRGB process is already running. If the GUI is open without an SDK server, the daemon reports that and does not spawn a competing instance. Discovery checks `PATH`, standard system locations, then `OpenRGB*.AppImage` under `$HOME/Applications` and `/opt`. Override with `openrgb_bin`, `openrgb_appimage`, or `RGB_MASTER_OPENRGB_BIN`. Temporary `/tmp/.mount_OpenRG*` paths are rejected.
 
 ## Tests
 

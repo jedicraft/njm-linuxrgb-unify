@@ -105,6 +105,10 @@ pub struct DeviceMatch {
     pub pid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    /// I2C slave address such as `0x70`. Matches regardless of bus number so
+    /// DRAM sticks survive adapter renumbering after a reinstall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i2c_address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidraw: Option<String>,
 }
@@ -112,9 +116,9 @@ pub struct DeviceMatch {
 impl DeviceMatch {
     pub fn matches_discovered(&self, device: &DiscoveredDevice) -> bool {
         if let Some(serial) = &self.serial {
-            if device.serial.as_deref() != Some(serial.as_str())
-                && !device.id.as_str().contains(serial)
-            {
+            let wanted = serial.trim();
+            let got = device.serial.as_deref().map(str::trim);
+            if got != Some(wanted) && !device.id.as_str().contains(wanted) {
                 return false;
             }
         }
@@ -132,6 +136,29 @@ impl DeviceMatch {
                 return false;
             }
         }
+        if let Some(address) = &self.i2c_address {
+            if !location_has_i2c_address(device.location.as_deref(), address) {
+                return false;
+            }
+        }
         true
     }
+}
+
+fn location_has_i2c_address(location: Option<&str>, address: &str) -> bool {
+    let Some(location) = location else {
+        return false;
+    };
+    let wanted = normalize_i2c_address(address);
+    location
+        .split(|c: char| !c.is_ascii_hexdigit() && c != 'x' && c != 'X')
+        .any(|token| normalize_i2c_address(token) == wanted)
+}
+
+fn normalize_i2c_address(value: &str) -> String {
+    let trimmed = value
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
+    trimmed.to_ascii_lowercase()
 }

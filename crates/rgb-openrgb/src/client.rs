@@ -31,6 +31,10 @@ impl OpenRgbClient {
         Ok(client)
     }
 
+    pub fn connect_with_reason(addr: impl ToSocketAddrs) -> std::result::Result<Self, String> {
+        Self::connect(addr).map_err(|err| err.to_string())
+    }
+
     pub fn protocol(&self) -> u32 {
         self.protocol
     }
@@ -47,6 +51,8 @@ impl OpenRgbClient {
         } else {
             0
         };
+        // OpenRGB 1.0rc2 reports protocol 5. Negotiate the highest version both
+        // sides support; never assume a newer layout than the server sent.
         self.protocol = server_version.min(CLIENT_PROTOCOL);
         let mut name = b"rgb-master".to_vec();
         name.push(0);
@@ -117,13 +123,20 @@ impl OpenRgbClient {
     }
 
     fn read_packet(&mut self) -> Result<Packet> {
-        let mut header_buf = [0u8; HEADER_LEN];
-        self.stream.read_exact(&mut header_buf)?;
-        let header = Packet::decode_header(&header_buf)?;
-        let mut payload = vec![0u8; header.size as usize];
-        if header.size > 0 {
-            self.stream.read_exact(&mut payload)?;
+        loop {
+            let mut header_buf = [0u8; HEADER_LEN];
+            self.stream.read_exact(&mut header_buf)?;
+            let header = Packet::decode_header(&header_buf)?;
+            let mut payload = vec![0u8; header.size as usize];
+            if header.size > 0 {
+                self.stream.read_exact(&mut payload)?;
+            }
+            // Device-list updates can arrive unsolicited; skip them and keep
+            // waiting for the reply to the request we just sent.
+            if header.packet_id == 100 {
+                continue;
+            }
+            return Ok(Packet { header, payload });
         }
-        Ok(Packet { header, payload })
     }
 }

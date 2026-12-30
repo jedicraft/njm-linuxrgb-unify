@@ -82,14 +82,13 @@ pub fn report_len(group: KeyGroup) -> usize {
 }
 
 /// Encode per-key color updates into one or more HID reports.
+///
+/// g810-led 0.4.3 does not accept per-key logo or multimedia writes on the
+/// G512/G513 (`getKeyGroupAddress` returns empty for multimedia, and `setKeys`
+/// skips the logo group). Logo color is applied with the native effect path.
 pub fn encode_key_colors(entries: &[(KeyAddr, Rgb)]) -> Vec<Vec<u8>> {
     let mut reports = Vec::new();
-    for group in [
-        KeyGroup::Logo,
-        KeyGroup::Indicators,
-        KeyGroup::Multimedia,
-        KeyGroup::Keys,
-    ] {
+    for group in [KeyGroup::Indicators, KeyGroup::Keys] {
         let grouped: Vec<(KeyAddr, Rgb)> = entries
             .iter()
             .copied()
