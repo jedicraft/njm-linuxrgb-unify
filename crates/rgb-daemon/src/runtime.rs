@@ -71,6 +71,7 @@ impl DaemonRuntime {
 
     pub fn apply_named_profile(&mut self, name: &str) -> rgb_core::Result<rgb_core::ApplyReport> {
         let profile = self.store.load(name)?;
+        info!(source = "apply-profile", profile = %name, "applying lighting write");
         let report = self.apply_live_profile(&profile)?;
         self.active_profile = Some(name.to_string());
         self.live = Some(profile);
@@ -132,6 +133,11 @@ impl DaemonRuntime {
         }
         let settings: Vec<DeviceSetting> = self.pending.values().cloned().collect();
         self.pending.clear();
+        info!(
+            source = "preview-flush",
+            devices = settings.len(),
+            "applying queued lighting writes"
+        );
         set_verify_writes(false);
         let _ = self.engine.apply_settings(&settings);
         set_verify_writes(true);
@@ -150,6 +156,7 @@ impl DaemonRuntime {
             return;
         }
         if let Some(live) = self.live.clone() {
+            info!(source = "preview-settle", "re-applying live lighting state");
             set_verify_writes(true);
             let _ = self.apply_live_profile(&live);
         }
@@ -159,7 +166,7 @@ impl DaemonRuntime {
     pub fn handle(&mut self, request: DaemonRequest) -> DaemonResponse {
         match request {
             DaemonRequest::Status => DaemonResponse::ok(self.status()),
-            DaemonRequest::Devices => DaemonResponse::ok(self.engine.discover_all()),
+            DaemonRequest::Devices => DaemonResponse::ok(self.refresh_devices()),
             DaemonRequest::State => DaemonResponse::ok(self.ui_state()),
             DaemonRequest::ListModes { device } => match self.list_modes(&device) {
                 Ok(payload) => DaemonResponse::ok(payload),
@@ -184,10 +191,12 @@ impl DaemonRuntime {
                 mode,
                 color,
                 preview,
-            } => match self.set_effect(&device, zone.as_deref(), &mode, color.as_deref(), preview) {
-                Ok(report) => DaemonResponse::ok(report),
-                Err(err) => DaemonResponse::error(err.to_string()),
-            },
+            } => {
+                match self.set_effect(&device, zone.as_deref(), &mode, color.as_deref(), preview) {
+                    Ok(report) => DaemonResponse::ok(report),
+                    Err(err) => DaemonResponse::error(err.to_string()),
+                }
+            }
             DaemonRequest::SyncAll { color, preview } => match self.sync_all(&color, preview) {
                 Ok(report) => DaemonResponse::ok(report),
                 Err(err) => DaemonResponse::error(err.to_string()),
@@ -486,6 +495,14 @@ impl DaemonRuntime {
     ) -> rgb_core::Result<rgb_core::engine::DeviceApplyResult> {
         let rgb = Rgb::from_hex(color)?;
         let setting = self.setting_for(device, zone, Effect::Static { color: rgb })?;
+        info!(
+            source = "set-color",
+            device,
+            zone = zone.unwrap_or("All"),
+            color = %rgb.to_hex(),
+            preview,
+            "applying lighting write"
+        );
         self.commit_setting(setting, preview, true)
     }
 
@@ -503,8 +520,66 @@ impl DaemonRuntime {
     }
 
     fn refresh_devices(&mut self) -> Vec<rgb_core::DiscoveredDevice> {
-        self.device_cache = self.engine.discover_all();
+        let mut devices = self.engine.discover_all();
+        self.overlay_live_state(&mut devices);
+        self.device_cache = devices;
         self.device_cache.clone()
+    }
+
+    fn overlay_live_state(&self, devices: &mut [rgb_core::DiscoveredDevice]) {
+        let Some(live) = &self.live else {
+            return;
+        };
+        for device in devices {
+            let Some(setting) = live
+                .devices
+                .values()
+                .find(|setting| setting.id == device.id.as_str())
+                .or_else(|| {
+                    live.devices.values().find(|setting| {
+                        setting
+                            .match_by
+                            .serial
+                            .as_deref()
+                            .is_some_and(|serial| device.serial.as_deref() == Some(serial))
+                    })
+                })
+                .or_else(|| {
+                    live.devices.values().find(|setting| {
+                        setting
+                            .name
+                            .as_deref()
+                            .is_some_and(|name| device.name.eq_ignore_ascii_case(name))
+                            || setting.match_by.name.as_deref().is_some_and(|name| {
+                                device
+                                    .name
+                                    .to_ascii_lowercase()
+                                    .contains(&name.to_ascii_lowercase())
+                            })
+                    })
+                })
+            else {
+                continue;
+            };
+            let effect = setting.fallback_effect();
+            device.active_mode = Some(mode_name_for_effect(&effect, &device.modes));
+            if let Some(color) = effect.primary_color() {
+                device.color = Some(color);
+            }
+            for (idx, zone) in device.zones.iter_mut().enumerate() {
+                let zone_effect = setting
+                    .zones
+                    .iter()
+                    .find(|entry| {
+                        entry.index == Some(idx as u8)
+                            || entry.name.eq_ignore_ascii_case(&zone.name)
+                    })
+                    .map(|entry| entry.effect.clone())
+                    .unwrap_or_else(|| effect.clone());
+                zone.mode = Some(mode_name_for_effect(&zone_effect, &device.modes));
+                zone.color = zone_effect.primary_color();
+            }
+        }
     }
 
     fn cached_devices(&mut self) -> Vec<rgb_core::DiscoveredDevice> {
@@ -540,11 +615,20 @@ impl DaemonRuntime {
         };
         let effect = effect_from_mode(mode, rgb);
         let setting = self.setting_for(device, zone, effect)?;
+        info!(
+            source = "set-effect",
+            device,
+            zone = zone.unwrap_or("All"),
+            mode,
+            preview,
+            "applying lighting write"
+        );
         self.commit_setting(setting, preview, !mode.eq_ignore_ascii_case("off"))
     }
 
     fn sync_all(&mut self, color: &str, preview: bool) -> rgb_core::Result<rgb_core::ApplyReport> {
         let rgb = Rgb::from_hex(color)?;
+        info!(source = "sync-all", color = %rgb.to_hex(), preview, "applying lighting write");
         let devices = if preview {
             self.cached_devices()
         } else {
@@ -587,6 +671,12 @@ impl DaemonRuntime {
         preview: bool,
         lighting_on: bool,
     ) -> rgb_core::Result<rgb_core::engine::DeviceApplyResult> {
+        info!(
+            source = "commit",
+            device = %setting.id,
+            preview,
+            "recording desired lighting state"
+        );
         self.remember_setting(setting.clone());
         self.lighting_on = lighting_on;
         if preview {
@@ -736,20 +826,39 @@ impl DaemonRuntime {
                 location: matched.and_then(|d| d.location.clone()),
                 ..DeviceMatch::default()
             },
-            zones: vec![ZoneSetting {
-                name: zone.unwrap_or("All").to_string(),
-                index: zone.and_then(|z| z.parse().ok()).or_else(|| {
-                    matched.and_then(|d| {
-                        zone.and_then(|name| {
+            zones: match zone {
+                Some(zone) if !zone.eq_ignore_ascii_case("All") => vec![ZoneSetting {
+                    name: zone.to_string(),
+                    index: zone.parse().ok().or_else(|| {
+                        matched.and_then(|d| {
                             d.zones
                                 .iter()
-                                .position(|z| z.name.eq_ignore_ascii_case(name))
+                                .position(|z| z.name.eq_ignore_ascii_case(zone))
                                 .map(|idx| idx as u8)
                         })
+                    }),
+                    effect: effect.clone(),
+                }],
+                _ => matched
+                    .map(|d| {
+                        d.zones
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, z)| ZoneSetting {
+                                name: z.name.clone(),
+                                index: Some(idx as u8),
+                                effect: effect.clone(),
+                            })
+                            .collect()
                     })
-                }),
-                effect: effect.clone(),
-            }],
+                    .unwrap_or_else(|| {
+                        vec![ZoneSetting {
+                            name: "All".into(),
+                            index: None,
+                            effect: effect.clone(),
+                        }]
+                    }),
+            },
             effect: Some(effect),
             lcd: None,
         })
@@ -757,6 +866,20 @@ impl DaemonRuntime {
 
     fn remember_setting(&mut self, setting: DeviceSetting) {
         let profile = self.live.get_or_insert_with(|| Profile::new("live"));
+        profile.devices.retain(|id, existing| {
+            id == &setting.id
+                || !(existing
+                    .match_by
+                    .serial
+                    .as_deref()
+                    .zip(setting.match_by.serial.as_deref())
+                    .is_some_and(|(a, b)| a == b)
+                    || existing
+                        .name
+                        .as_deref()
+                        .zip(setting.name.as_deref())
+                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
+        });
         profile.devices.insert(setting.id.clone(), setting);
     }
 }
@@ -797,6 +920,37 @@ fn setting_from_discovered(device: &rgb_core::DiscoveredDevice, effect: Effect) 
         effect: Some(effect),
         lcd: None,
     }
+}
+
+fn mode_name_for_effect(effect: &Effect, modes: &[String]) -> String {
+    let wanted = match effect {
+        Effect::Off => "Off",
+        Effect::Static { .. } => "Static",
+        Effect::Direct { .. } => "Direct",
+        Effect::Breathing { .. } => "Breathing",
+        Effect::Cycle { .. } => "Rainbow",
+        Effect::Mode { name, .. } => name.as_str(),
+    };
+    modes
+        .iter()
+        .find(|mode| mode.eq_ignore_ascii_case(wanted))
+        .cloned()
+        .or_else(|| {
+            if wanted.eq_ignore_ascii_case("Rainbow") {
+                modes
+                    .iter()
+                    .find(|mode| mode.eq_ignore_ascii_case("Cycle"))
+                    .cloned()
+            } else if wanted.eq_ignore_ascii_case("Direct") {
+                modes
+                    .iter()
+                    .find(|mode| mode.eq_ignore_ascii_case("Static"))
+                    .cloned()
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| wanted.to_string())
 }
 
 fn effect_from_mode(mode: &str, color: Option<Rgb>) -> Effect {

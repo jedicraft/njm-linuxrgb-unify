@@ -1,8 +1,8 @@
 use crate::tray::TrayFlags;
-use rgb_core::ipc::DaemonRequest;
-use rgb_ui::{Client, UiModel, UiWorker};
 use eframe::egui::{self, Color32, RichText};
 use rgb_core::color::Rgb;
+use rgb_core::ipc::DaemonRequest;
+use rgb_ui::{Client, UiModel, UiWorker};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -113,7 +113,7 @@ impl MasterApp {
                 ui.label("Sync all");
                 let mut color = rgb_to_color32(self.model.sync_color);
                 if ui.color_edit_button_srgba(&mut color).changed() {
-                    self.model.sync_color = color32_to_rgb(color);
+                    self.model.note_sync_color(color32_to_rgb(color));
                     self.worker.preview(
                         "sync-all",
                         DaemonRequest::SyncAll {
@@ -128,7 +128,7 @@ impl MasterApp {
                     .add(egui::Slider::new(&mut brightness, 0.0..=100.0).text("brightness"))
                     .changed()
                 {
-                    self.model.brightness = brightness as u8;
+                    self.model.note_brightness(brightness as u8);
                     self.worker.preview(
                         "brightness",
                         DaemonRequest::Brightness {
@@ -203,7 +203,10 @@ impl MasterApp {
                 ui.heading("Devices");
                 for (idx, device) in self.model.devices.iter().enumerate() {
                     let label = format!("{} ({})", device.device.name, device.device.backend);
-                    if ui.selectable_label(self.model.selected == idx, label).clicked() {
+                    if ui
+                        .selectable_label(self.model.selected == idx, label)
+                        .clicked()
+                    {
                         self.model.selected = idx;
                     }
                 }
@@ -238,15 +241,14 @@ impl MasterApp {
                         format!("effect:{}", view.device.id),
                         DaemonRequest::SetEffect {
                             device: view.device.id.to_string(),
-                            zone: view.selected_zone.clone(),
+                            zone: None,
                             mode: mode.clone(),
                             color: Some(color),
                             preview: true,
                         },
                     );
-                    if let Some(selected) = self.model.selected_device_mut() {
-                        selected.mode = mode;
-                    }
+                    self.model
+                        .note_mode(view.device.id.as_str(), mode);
                 }
             });
             ui.horizontal(|ui| {
@@ -267,9 +269,7 @@ impl MasterApp {
                             preview: true,
                         },
                     );
-                    if let Some(selected) = self.model.selected_device_mut() {
-                        selected.color = rgb;
-                    }
+                    self.model.note_color(view.device.id.as_str(), rgb);
                 }
             });
             ui.separator();
@@ -299,6 +299,7 @@ impl MasterApp {
                                 preview: true,
                             },
                         );
+                        self.model.note_color(view.device.id.as_str(), rgb);
                     }
                 });
             }

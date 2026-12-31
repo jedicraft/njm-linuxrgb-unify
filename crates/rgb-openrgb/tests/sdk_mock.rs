@@ -452,12 +452,8 @@ fn backend_skips_g512_and_applies_static_color() {
     let writes = write_ids(&packets);
     assert!(writes.contains(&PKT_UPDATE_MODE));
     assert!(
-        !writes.contains(&PKT_SET_CUSTOM_MODE),
-        "mode-specific Static must not switch the controller into Direct"
-    );
-    assert!(
-        !writes.contains(&PKT_UPDATE_LEDS),
-        "mode-specific Static must not send UpdateLEDs"
+        writes.contains(&PKT_UPDATE_LEDS),
+        "Aura addressable Static must send a full per-LED buffer so ARGB headers stay lit"
     );
 }
 

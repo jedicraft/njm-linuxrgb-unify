@@ -115,8 +115,16 @@ fn handle(request: &IpcRequest, recorded: &Arc<Mutex<Recorded>>) -> IpcResponse 
             }
             handle(request, recorded)
         }
-        IpcRequest::SetRgbEffect { .. } => {
-            recorded.lock().unwrap().methods.push("SetRgbEffect".into());
+        IpcRequest::SetRgbEffect { zone, .. } => {
+            recorded
+                .lock()
+                .unwrap()
+                .methods
+                .push(format!("SetRgbEffect:{zone}"));
+            IpcResponse::Ok { data: json!(null) }
+        }
+        IpcRequest::SetRgbConfig { .. } => {
+            recorded.lock().unwrap().methods.push("SetRgbConfig".into());
             IpcResponse::Ok { data: json!(null) }
         }
         IpcRequest::SetRgbDirect { .. } => {
@@ -207,6 +215,7 @@ fn method_name(request: &IpcRequest) -> &'static str {
         IpcRequest::SetRgbDirect { .. } => "SetRgbDirect",
         IpcRequest::SetLcdMedia { .. } => "SetLcdMedia",
         IpcRequest::SetLcdBrightness { .. } => "SetLcdBrightness",
+        IpcRequest::SetRgbConfig { .. } => "SetRgbConfig",
     }
 }
 
@@ -233,7 +242,7 @@ fn json_ipc_framing_get_daemon_info_and_guarded_write() {
     assert!(rec.methods.iter().any(|m| m == "Ping"));
     assert!(rec.methods.iter().any(|m| m == "GetDaemonInfo"));
     assert!(rec.guarded >= 1);
-    assert!(rec.methods.iter().any(|m| m == "SetRgbEffect"));
+    assert!(rec.methods.iter().any(|m| m.starts_with("SetRgbEffect")));
 }
 
 #[test]
@@ -246,6 +255,14 @@ fn backend_applies_rgb_and_lcd_over_unix_socket() {
     let devices = backend.discover().unwrap();
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].id.as_str(), "hid:0416:7395:1-10.1");
+    assert!(
+        !devices[0]
+            .modes
+            .iter()
+            .any(|mode| mode.eq_ignore_ascii_case("Direct")),
+        "Galahad II Vision must not advertise Direct"
+    );
+    assert_eq!(devices[0].active_mode.as_deref(), Some("Static"));
 
     backend
         .apply_device(&DeviceSetting {
@@ -293,7 +310,9 @@ fn backend_applies_rgb_and_lcd_over_unix_socket() {
         .unwrap();
 
     let rec = recorded.lock().unwrap();
-    assert!(rec.methods.iter().filter(|m| *m == "SetRgbEffect").count() >= 2);
+    assert!(rec.methods.iter().any(|m| m == "SetRgbEffect:0"));
+    assert!(rec.methods.iter().any(|m| m == "SetRgbEffect:1"));
+    assert!(rec.methods.iter().any(|m| m == "SetRgbConfig"));
     assert!(rec
         .methods
         .iter()
@@ -312,7 +331,10 @@ fn unset_lcd_fields_write_nothing() {
         .unwrap();
     let rec = recorded.lock().unwrap();
     assert!(!rec.methods.iter().any(|m| m.starts_with("SetLcdMedia")));
-    assert!(!rec.methods.iter().any(|m| m.starts_with("SetLcdBrightness")));
+    assert!(!rec
+        .methods
+        .iter()
+        .any(|m| m.starts_with("SetLcdBrightness")));
 }
 
 #[test]
@@ -331,7 +353,10 @@ fn identical_brightness_is_not_rewritten() {
         )
         .unwrap();
     let rec = recorded.lock().unwrap();
-    assert!(!rec.methods.iter().any(|m| m.starts_with("SetLcdBrightness")));
+    assert!(!rec
+        .methods
+        .iter()
+        .any(|m| m.starts_with("SetLcdBrightness")));
 }
 
 #[test]

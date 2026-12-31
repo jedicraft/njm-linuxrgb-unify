@@ -32,6 +32,8 @@ impl LightingBackend for MockBackend {
             zones: vec![ZoneInfo {
                 name: "Zone".into(),
                 led_count: 1,
+                mode: None,
+                color: None,
             }],
             led_count: 1,
             modes: vec!["Static".into(), "Off".into()],

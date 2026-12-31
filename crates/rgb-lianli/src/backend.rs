@@ -7,7 +7,7 @@ use rgb_core::effect::{DeviceSetting, Effect, LcdSetting};
 use rgb_core::{CoreError, Result};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use tracing::warn;
+use tracing::{info, warn};
 
 /// Controls Galahad II RGB + LCD through lianli-daemon native Unix socket IPC.
 ///
@@ -70,16 +70,13 @@ impl LianLiBackend {
     fn apply_native(&mut self, setting: &DeviceSetting) -> Result<()> {
         let device_id = self.resolve_device_id(setting);
         let caps = self.capabilities_for(&device_id);
-        if setting.zones.is_empty() {
-            let effect = setting.fallback_effect();
-            self.apply_zone_effect(&device_id, 0, &effect, caps.as_ref())?;
-            self.apply_zone_effect(&device_id, 1, &effect, caps.as_ref())?;
-        } else {
-            for zone in &setting.zones {
-                let index = zone.index.unwrap_or(0);
-                self.apply_zone_effect(&device_id, index, &zone.effect, caps.as_ref())?;
-            }
+        let writes = zone_writes(setting);
+        let mut persisted = Vec::new();
+        for (zone, effect) in &writes {
+            let rgb = self.apply_zone_effect(&device_id, *zone, effect, caps.as_ref())?;
+            persisted.push((*zone, rgb));
         }
+        self.persist_rgb_zones(&device_id, &persisted)?;
         Ok(())
     }
 
@@ -89,62 +86,107 @@ impl LianLiBackend {
         zone: u8,
         effect: &Effect,
         caps: Option<&RgbDeviceCapabilities>,
-    ) -> Result<()> {
+    ) -> Result<RgbEffect> {
         if matches!(effect, Effect::Direct { .. }) {
-            if caps.map(|c| c.supports_direct).unwrap_or(false) {
-                return Err(CoreError::msg(
-                    "direct mode was requested but this client maps Galahad lighting through native effects",
-                ));
-            }
+            // Galahad II Vision has no Direct mode. Map it to Static so a UI
+            // or profile request cannot land as Off or an unsupported write.
             let fill = match effect {
                 Effect::Direct { fill, .. } => fill.unwrap_or(Rgb::DEFAULT_PURPLE),
                 _ => Rgb::DEFAULT_PURPLE,
             };
-            return self.apply_zone_effect(
-                device_id,
-                zone,
-                &Effect::Static { color: fill },
-                caps,
-            );
+            return self.apply_zone_effect(device_id, zone, &Effect::Static { color: fill }, caps);
         }
         let rgb = map_effect(effect, caps)?;
-        if self.zone_already_matches(device_id, zone, &rgb) {
-            return Ok(());
-        }
+        info!(
+            device = %device_id,
+            zone,
+            mode = %rgb.mode,
+            brightness = rgb.brightness,
+            colors = ?rgb.colors,
+            "lianli SetRgbEffect"
+        );
         self.client
-            .set_rgb_effect(device_id, zone, rgb)
-            .map_err(|e| CoreError::msg(e.to_string()))
+            .set_rgb_effect(device_id, zone, rgb.clone())
+            .map_err(|e| CoreError::msg(e.to_string()))?;
+        Ok(rgb)
     }
 
-    fn zone_already_matches(&mut self, device_id: &str, zone: u8, wanted: &RgbEffect) -> bool {
-        let Ok(config) = self.client.get_config() else {
-            return false;
-        };
-        let Some(devices) = config
-            .get("rgb")
-            .and_then(|rgb| rgb.get("devices"))
-            .and_then(|d| d.as_array())
-        else {
-            return false;
-        };
-        for device in devices {
-            if device.get("device_id").and_then(|v| v.as_str()) != Some(device_id) {
-                continue;
-            }
-            let Some(zones) = device.get("zones").and_then(|z| z.as_array()) else {
-                continue;
+    fn persist_rgb_zones(&mut self, device_id: &str, writes: &[(u8, RgbEffect)]) -> Result<()> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let mut config = self
+            .client
+            .get_config()
+            .map_err(|e| CoreError::msg(e.to_string()))?;
+        let rgb = config
+            .as_object_mut()
+            .and_then(|obj| obj.get_mut("rgb"))
+            .cloned()
+            .unwrap_or_else(|| json!({ "enabled": true, "devices": [] }));
+        let mut rgb = rgb;
+        {
+            let devices = rgb
+                .as_object_mut()
+                .ok_or_else(|| CoreError::msg("lianli rgb config is not an object"))?
+                .entry("devices")
+                .or_insert_with(|| json!([]));
+            let list = devices
+                .as_array_mut()
+                .ok_or_else(|| CoreError::msg("lianli rgb.devices is not an array"))?;
+            let device = if let Some(existing) = list
+                .iter_mut()
+                .find(|entry| entry.get("device_id").and_then(|v| v.as_str()) == Some(device_id))
+            {
+                existing
+            } else {
+                list.push(json!({ "device_id": device_id, "zones": [] }));
+                list.last_mut()
+                    .ok_or_else(|| CoreError::msg("failed to insert lianli rgb device"))?
             };
-            for entry in zones {
-                if entry.get("zone_index").and_then(|v| v.as_u64()) != Some(u64::from(zone)) {
-                    continue;
-                }
-                if let Some(effect) = entry.get("effect") {
-                    return effect_matches(effect, wanted);
+            let zones = device
+                .as_object_mut()
+                .ok_or_else(|| CoreError::msg("lianli rgb device is not an object"))?
+                .entry("zones")
+                .or_insert_with(|| json!([]));
+            let zone_list = zones
+                .as_array_mut()
+                .ok_or_else(|| CoreError::msg("lianli rgb zones is not an array"))?;
+            for (zone, effect) in writes {
+                let encoded =
+                    serde_json::to_value(effect).map_err(|e| CoreError::msg(e.to_string()))?;
+                if let Some(entry) = zone_list.iter_mut().find(|entry| {
+                    entry.get("zone_index").and_then(|v| v.as_u64()) == Some(u64::from(*zone))
+                }) {
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("effect".into(), encoded);
+                    }
+                } else {
+                    zone_list.push(json!({ "zone_index": zone, "effect": encoded }));
                 }
             }
         }
-        false
+        info!(device = %device_id, zones = writes.len(), "persisting lianli RGB config");
+        self.client
+            .set_rgb_config(rgb)
+            .map_err(|e| CoreError::msg(e.to_string()))
     }
+}
+
+fn zone_writes(setting: &DeviceSetting) -> Vec<(u8, Effect)> {
+    let whole_device = setting.zones.is_empty()
+        || setting.zones.iter().all(|zone| {
+            zone.index.is_none() && (zone.name.eq_ignore_ascii_case("All") || zone.name.is_empty())
+        });
+    if whole_device {
+        let effect = setting.fallback_effect();
+        return vec![(0, effect.clone()), (1, effect)];
+    }
+    setting
+        .zones
+        .iter()
+        .map(|zone| (zone.index.unwrap_or(0), zone.effect.clone()))
+        .collect()
 }
 
 impl LightingBackend for LianLiBackend {
@@ -156,13 +198,13 @@ impl LightingBackend for LianLiBackend {
         match self.client.list_devices() {
             Ok(devices) => {
                 let caps = self.client.get_rgb_capabilities().unwrap_or_default();
+                let config = self.client.get_config().ok();
                 Ok(devices
                     .into_iter()
                     .filter(|d| d.has_rgb || d.has_lcd || d.pid == 0x7395)
                     .map(|d| {
-                        let modes = caps
-                            .iter()
-                            .find(|cap| cap.device_id == d.device_id)
+                        let cap = caps.iter().find(|cap| cap.device_id == d.device_id);
+                        let mut modes = cap
                             .map(|cap| cap.supported_modes.clone())
                             .filter(|modes| !modes.is_empty())
                             .unwrap_or_else(|| {
@@ -176,16 +218,31 @@ impl LightingBackend for LianLiBackend {
                                     "Meteor".into(),
                                 ]
                             });
-                        let zones = vec![
+                        if !cap.map(|c| c.supports_direct).unwrap_or(false) {
+                            modes.retain(|mode| !mode.eq_ignore_ascii_case("Direct"));
+                        }
+                        let mut zones = vec![
                             ZoneInfo {
                                 name: "Pump Head".into(),
                                 led_count: 12,
+                                mode: None,
+                                color: None,
                             },
                             ZoneInfo {
                                 name: "Fans".into(),
                                 led_count: 24,
+                                mode: None,
+                                color: None,
                             },
                         ];
+                        if let Some(config) = &config {
+                            fill_zone_state(config, &d.device_id, &mut zones);
+                        }
+                        let active_mode = zones
+                            .iter()
+                            .find_map(|zone| zone.mode.clone())
+                            .or_else(|| Some("Static".into()));
+                        let color = zones.iter().find_map(|zone| zone.color);
                         DiscoveredDevice {
                             id: DeviceId::new(d.device_id.clone()),
                             name: if d.name.is_empty() {
@@ -200,8 +257,8 @@ impl LightingBackend for LianLiBackend {
                             zones,
                             led_count: 36,
                             modes,
-                            active_mode: None,
-                            color: None,
+                            active_mode,
+                            color,
                         }
                     })
                     .collect())
@@ -441,7 +498,11 @@ fn map_effect(effect: &Effect, caps: Option<&RgbDeviceCapabilities>) -> Result<R
 }
 
 fn canonical_mode_name(name: &str) -> String {
-    match name.to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
+    match name
+        .to_ascii_lowercase()
+        .replace([' ', '_', '-'], "")
+        .as_str()
+    {
         "off" => "Off".into(),
         "static" => "Static".into(),
         "rainbow" => "Rainbow".into(),
@@ -450,30 +511,52 @@ fn canonical_mode_name(name: &str) -> String {
         "runway" => "Runway".into(),
         "meteor" => "Meteor".into(),
         "cycle" | "colorcycle" => "Rainbow".into(),
+        "direct" => "Static".into(),
         other => other.to_string(),
     }
 }
 
-fn effect_matches(saved: &Value, wanted: &RgbEffect) -> bool {
-    let mode = saved.get("mode").and_then(|v| v.as_str()).unwrap_or("");
-    if !mode.eq_ignore_ascii_case(&wanted.mode) {
-        return false;
-    }
-    if let Some(colors) = saved.get("colors").and_then(|v| v.as_array()) {
-        let saved_colors: Vec<[u8; 3]> = colors
-            .iter()
-            .filter_map(|c| {
-                let arr = c.as_array()?;
-                Some([
-                    arr.first()?.as_u64()? as u8,
-                    arr.get(1)?.as_u64()? as u8,
-                    arr.get(2)?.as_u64()? as u8,
-                ])
-            })
-            .collect();
-        if !wanted.colors.is_empty() && saved_colors != wanted.colors {
-            return false;
+fn fill_zone_state(config: &Value, device_id: &str, zones: &mut [ZoneInfo]) {
+    let Some(devices) = config
+        .get("rgb")
+        .and_then(|rgb| rgb.get("devices"))
+        .and_then(|d| d.as_array())
+    else {
+        return;
+    };
+    let Some(device) = devices
+        .iter()
+        .find(|entry| entry.get("device_id").and_then(|v| v.as_str()) == Some(device_id))
+    else {
+        return;
+    };
+    let Some(saved) = device.get("zones").and_then(|z| z.as_array()) else {
+        return;
+    };
+    for entry in saved {
+        let Some(index) = entry.get("zone_index").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let Some(zone) = zones.get_mut(index as usize) else {
+            continue;
+        };
+        if let Some(effect) = entry.get("effect") {
+            zone.mode = effect
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(|mode| mode.to_string());
+            zone.color = effect
+                .get("colors")
+                .and_then(|v| v.as_array())
+                .and_then(|colors| colors.first())
+                .and_then(|c| c.as_array())
+                .and_then(|arr| {
+                    Some(Rgb::new(
+                        arr.first()?.as_u64()? as u8,
+                        arr.get(1)?.as_u64()? as u8,
+                        arr.get(2)?.as_u64()? as u8,
+                    ))
+                });
         }
     }
-    true
 }

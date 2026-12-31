@@ -300,5 +300,14 @@ fn set_effect_survives_hotplug_reapply() {
         Rgb::new(0, 255, 0),
         "hotplug/late reapply must keep the live color, not the saved purple profile; got {color}"
     );
-}
 
+    let snapshot = request(&socket, r#"{"method":"state"}"#);
+    assert!(
+        snapshot.contains("#00FF00") || snapshot.contains("\"g\":255"),
+        "daemon state must report the desired live color, got {snapshot}"
+    );
+    assert!(
+        snapshot.contains("\"active_mode\":\"Static\"") || snapshot.contains("Static"),
+        "daemon state must report the desired live mode, got {snapshot}"
+    );
+}

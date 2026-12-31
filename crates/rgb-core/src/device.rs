@@ -77,6 +77,12 @@ impl From<String> for DeviceId {
 pub struct ZoneInfo {
     pub name: String,
     pub led_count: u32,
+    /// Last desired or reported mode for this zone, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Last desired or reported color for this zone, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<crate::color::Rgb>,
 }
 
 /// Device snapshot returned by discovery / status.
