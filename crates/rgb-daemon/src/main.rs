@@ -5,7 +5,7 @@ use rgb_daemon::openrgb_discover::{resolve_openrgb, ResolveContext};
 use rgb_daemon::openrgb_launch::{
     gui_without_sdk_reason, launch_openrgb, openrgb_listening, wait_for_openrgb,
 };
-use rgb_daemon::runtime::{load_startup_profile, watch_backends, DaemonRuntime};
+use rgb_daemon::runtime::{load_startup_profile, preview_loop, watch_backends, DaemonRuntime};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -94,9 +94,11 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let watch = watch_backends(runtime.clone());
+    let preview = preview_loop(runtime.clone());
     tokio::select! {
         result = serve => result?,
         _ = watch => {}
+        _ = preview => {}
         _ = tokio::signal::ctrl_c() => {
             info!("shutting down rgb-masterd");
         }

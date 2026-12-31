@@ -5,7 +5,7 @@ pub mod client;
 pub mod error;
 pub mod protocol;
 
-pub use backend::{snapshot_live, OpenRgbBackend};
+pub use backend::{set_verify_writes, snapshot_live, OpenRgbBackend};
 pub use client::OpenRgbClient;
 pub use error::{OpenRgbError, Result};
 pub use protocol::{

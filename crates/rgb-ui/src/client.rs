@@ -66,6 +66,7 @@ impl Client {
             device: device.to_string(),
             color: color.to_string(),
             zone: zone.map(|z| z.to_string()),
+            preview: false,
         })?;
         Ok(())
     }
@@ -82,6 +83,7 @@ impl Client {
             zone: zone.map(|z| z.to_string()),
             mode: mode.to_string(),
             color: color.map(|c| c.to_string()),
+            preview: false,
         })?;
         Ok(())
     }
@@ -89,6 +91,7 @@ impl Client {
     pub fn sync_all(&self, color: &str) -> anyhow::Result<()> {
         self.request(&DaemonRequest::SyncAll {
             color: color.to_string(),
+            preview: false,
         })?;
         Ok(())
     }
@@ -104,7 +107,10 @@ impl Client {
     }
 
     pub fn brightness(&self, percent: u8) -> anyhow::Result<()> {
-        self.request(&DaemonRequest::Brightness { percent })?;
+        self.request(&DaemonRequest::Brightness {
+            percent,
+            preview: false,
+        })?;
         Ok(())
     }
 

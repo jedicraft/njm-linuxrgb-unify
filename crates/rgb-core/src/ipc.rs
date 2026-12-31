@@ -54,6 +54,9 @@ pub enum DaemonRequest {
         color: String,
         #[serde(default)]
         zone: Option<String>,
+        /// Live preview: record desired state and return before hardware settles.
+        #[serde(default)]
+        preview: bool,
     },
     #[serde(rename = "set-effect")]
     SetEffect {
@@ -63,15 +66,25 @@ pub enum DaemonRequest {
         mode: String,
         #[serde(default)]
         color: Option<String>,
+        #[serde(default)]
+        preview: bool,
     },
     #[serde(rename = "sync-all")]
-    SyncAll { color: String },
+    SyncAll {
+        color: String,
+        #[serde(default)]
+        preview: bool,
+    },
     #[serde(rename = "all-off")]
     AllOff,
     #[serde(rename = "all-on")]
     AllOn,
     #[serde(rename = "brightness")]
-    Brightness { percent: u8 },
+    Brightness {
+        percent: u8,
+        #[serde(default)]
+        preview: bool,
+    },
     #[serde(rename = "list-profiles")]
     ListProfiles,
     #[serde(rename = "save-profile")]

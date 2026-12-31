@@ -17,9 +17,10 @@ use rgb_core::store::ProfileStore;
 use rgb_core::VERSION;
 use rgb_g512::OptionalG512Backend;
 use rgb_lianli::LianLiBackend;
-use rgb_openrgb::{snapshot_live, OpenRgbBackend};
-use std::collections::HashSet;
+use rgb_openrgb::{set_verify_writes, snapshot_live, OpenRgbBackend};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
@@ -32,6 +33,10 @@ pub struct DaemonRuntime {
     live: Option<Profile>,
     brightness: u8,
     lighting_on: bool,
+    pending: BTreeMap<String, DeviceSetting>,
+    last_preview: Option<Instant>,
+    preview_needs_verify: bool,
+    device_cache: Vec<rgb_core::DiscoveredDevice>,
 }
 
 impl DaemonRuntime {
@@ -57,6 +62,10 @@ impl DaemonRuntime {
             live: None,
             brightness: 100,
             lighting_on: true,
+            pending: BTreeMap::new(),
+            last_preview: None,
+            preview_needs_verify: false,
+            device_cache: Vec::new(),
         }
     }
 
@@ -74,6 +83,10 @@ impl DaemonRuntime {
     }
 
     pub fn reload_and_reapply(&mut self) -> rgb_core::Result<rgb_core::ApplyReport> {
+        if let Some(live) = self.live.clone() {
+            info!(profile = %live.name, "re-applying live lighting state");
+            return self.apply_live_profile(&live);
+        }
         let name = self
             .active_profile
             .clone()
@@ -83,13 +96,18 @@ impl DaemonRuntime {
     }
 
     /// If a backend came up after the profile was first applied, push the
-    /// active profile to that backend only.
+    /// current live state to that backend only.
     pub fn apply_late_backends(&mut self) {
-        let Some(name) = self.active_profile.clone() else {
-            return;
-        };
-        let Ok(profile) = self.store.load(&name) else {
-            return;
+        let profile = if let Some(live) = self.live.clone() {
+            live
+        } else {
+            let Some(name) = self.active_profile.clone() else {
+                return;
+            };
+            let Ok(profile) = self.store.load(&name) else {
+                return;
+            };
+            profile
         };
         for kind in [BackendKind::OpenRgb, BackendKind::LianLi, BackendKind::G512] {
             if self.applied_backends.contains(&kind) {
@@ -100,12 +118,42 @@ impl DaemonRuntime {
             }
             match self.engine.apply_profile_for_backend(&profile, kind) {
                 Ok(report) => {
-                    info!(backend = %kind, failures = report.failure_count(), "applied active profile to late backend");
+                    info!(backend = %kind, failures = report.failure_count(), "applied live state to late backend");
                     self.applied_backends.insert(kind);
                 }
                 Err(err) => warn!(backend = %kind, error = %err, "late backend apply failed"),
             }
         }
+    }
+
+    pub fn flush_preview(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let settings: Vec<DeviceSetting> = self.pending.values().cloned().collect();
+        self.pending.clear();
+        set_verify_writes(false);
+        let _ = self.engine.apply_settings(&settings);
+        set_verify_writes(true);
+        self.last_preview = Some(Instant::now());
+        self.preview_needs_verify = true;
+    }
+
+    pub fn verify_preview_if_settled(&mut self) {
+        if !self.preview_needs_verify || !self.pending.is_empty() {
+            return;
+        }
+        let Some(last) = self.last_preview else {
+            return;
+        };
+        if last.elapsed() < std::time::Duration::from_millis(180) {
+            return;
+        }
+        if let Some(live) = self.live.clone() {
+            set_verify_writes(true);
+            let _ = self.apply_live_profile(&live);
+        }
+        self.preview_needs_verify = false;
     }
 
     pub fn handle(&mut self, request: DaemonRequest) -> DaemonResponse {
@@ -125,7 +173,8 @@ impl DaemonRuntime {
                 device,
                 color,
                 zone,
-            } => match self.set_color(&device, &color, zone.as_deref()) {
+                preview,
+            } => match self.set_color(&device, &color, zone.as_deref(), preview) {
                 Ok(report) => DaemonResponse::ok(report),
                 Err(err) => DaemonResponse::error(err.to_string()),
             },
@@ -134,11 +183,12 @@ impl DaemonRuntime {
                 zone,
                 mode,
                 color,
-            } => match self.set_effect(&device, zone.as_deref(), &mode, color.as_deref()) {
+                preview,
+            } => match self.set_effect(&device, zone.as_deref(), &mode, color.as_deref(), preview) {
                 Ok(report) => DaemonResponse::ok(report),
                 Err(err) => DaemonResponse::error(err.to_string()),
             },
-            DaemonRequest::SyncAll { color } => match self.sync_all(&color) {
+            DaemonRequest::SyncAll { color, preview } => match self.sync_all(&color, preview) {
                 Ok(report) => DaemonResponse::ok(report),
                 Err(err) => DaemonResponse::error(err.to_string()),
             },
@@ -150,10 +200,12 @@ impl DaemonRuntime {
                 Ok(report) => DaemonResponse::ok(report),
                 Err(err) => DaemonResponse::error(err.to_string()),
             },
-            DaemonRequest::Brightness { percent } => match self.set_brightness(percent) {
-                Ok(report) => DaemonResponse::ok(report),
-                Err(err) => DaemonResponse::error(err.to_string()),
-            },
+            DaemonRequest::Brightness { percent, preview } => {
+                match self.set_brightness(percent, preview) {
+                    Ok(report) => DaemonResponse::ok(report),
+                    Err(err) => DaemonResponse::error(err.to_string()),
+                }
+            }
             DaemonRequest::ListProfiles => match self.store.list() {
                 Ok(profiles) => DaemonResponse::ok(ProfilesPayload {
                     profiles,
@@ -207,7 +259,12 @@ impl DaemonRuntime {
     }
 
     fn status(&mut self) -> DaemonStatus {
-        let devices = self.engine.discover_all();
+        let _ = self.refresh_devices();
+        self.status_from_cache()
+    }
+
+    fn status_from_cache(&mut self) -> DaemonStatus {
+        let devices = self.device_cache.clone();
         let openrgb = self.openrgb_availability();
         let lianli = self.engine.backend_availability(BackendKind::LianLi);
         let g512 = self.engine.backend_availability(BackendKind::G512);
@@ -425,58 +482,16 @@ impl DaemonRuntime {
         device: &str,
         color: &str,
         zone: Option<&str>,
+        preview: bool,
     ) -> rgb_core::Result<rgb_core::engine::DeviceApplyResult> {
         let rgb = Rgb::from_hex(color)?;
-        let discovered = self.engine.discover_all();
-        let matched = discovered.iter().find(|d| {
-            d.id.as_str() == device
-                || d.name.eq_ignore_ascii_case(device)
-                || d.serial.as_deref() == Some(device)
-                || d.location.as_deref() == Some(device)
-        });
-        let owner = matched
-            .map(|d| d.backend)
-            .or_else(|| {
-                self.engine
-                    .ownership()
-                    .owner_of(&rgb_core::DeviceId::new(device))
-            })
-            .unwrap_or(BackendKind::OpenRgb);
-        let setting = DeviceSetting {
-            id: matched
-                .map(|d| d.id.to_string())
-                .unwrap_or_else(|| device.to_string()),
-            name: matched
-                .map(|d| d.name.clone())
-                .or_else(|| Some(device.to_string())),
-            backend: owner,
-            match_by: DeviceMatch {
-                serial: matched
-                    .and_then(|d| d.serial.clone())
-                    .or_else(|| Some(device.to_string())),
-                name: matched
-                    .map(|d| d.name.clone())
-                    .or_else(|| Some(device.to_string())),
-                location: matched.and_then(|d| d.location.clone()),
-                ..DeviceMatch::default()
-            },
-            zones: vec![ZoneSetting {
-                name: zone.unwrap_or("All").to_string(),
-                index: zone.and_then(|z| z.parse().ok()),
-                effect: Effect::Static { color: rgb },
-            }],
-            effect: Some(Effect::Static { color: rgb }),
-            lcd: None,
-        };
-        let result = self.engine.apply_device_setting(&setting);
-        self.remember_setting(setting);
-        self.lighting_on = true;
-        Ok(result)
+        let setting = self.setting_for(device, zone, Effect::Static { color: rgb })?;
+        self.commit_setting(setting, preview, true)
     }
 
     fn ui_state(&mut self) -> UiState {
-        let status = self.status();
-        let devices = self.engine.discover_all();
+        let devices = self.refresh_devices();
+        let status = self.status_from_cache();
         let profiles = self.store.list().unwrap_or_default();
         UiState {
             status,
@@ -484,6 +499,19 @@ impl DaemonRuntime {
             profiles,
             brightness: self.brightness,
             lighting_on: self.lighting_on,
+        }
+    }
+
+    fn refresh_devices(&mut self) -> Vec<rgb_core::DiscoveredDevice> {
+        self.device_cache = self.engine.discover_all();
+        self.device_cache.clone()
+    }
+
+    fn cached_devices(&mut self) -> Vec<rgb_core::DiscoveredDevice> {
+        if self.device_cache.is_empty() {
+            self.refresh_devices()
+        } else {
+            self.device_cache.clone()
         }
     }
 
@@ -504,6 +532,7 @@ impl DaemonRuntime {
         zone: Option<&str>,
         mode: &str,
         color: Option<&str>,
+        preview: bool,
     ) -> rgb_core::Result<rgb_core::engine::DeviceApplyResult> {
         let rgb = match color {
             Some(value) => Some(Rgb::from_hex(value)?),
@@ -511,26 +540,66 @@ impl DaemonRuntime {
         };
         let effect = effect_from_mode(mode, rgb);
         let setting = self.setting_for(device, zone, effect)?;
-        let result = self.engine.apply_device_setting(&setting);
-        self.remember_setting(setting);
-        self.lighting_on = !mode.eq_ignore_ascii_case("off");
-        Ok(result)
+        self.commit_setting(setting, preview, !mode.eq_ignore_ascii_case("off"))
     }
 
-    fn sync_all(&mut self, color: &str) -> rgb_core::Result<rgb_core::ApplyReport> {
+    fn sync_all(&mut self, color: &str, preview: bool) -> rgb_core::Result<rgb_core::ApplyReport> {
         let rgb = Rgb::from_hex(color)?;
-        let devices = self.engine.discover_all();
-        let mut results = Vec::new();
+        let devices = if preview {
+            self.cached_devices()
+        } else {
+            self.refresh_devices()
+        };
+        let mut settings = Vec::new();
         for device in devices {
             let setting = setting_from_discovered(&device, Effect::Static { color: rgb });
-            results.push(self.engine.apply_device_setting(&setting));
-            self.remember_setting(setting);
+            self.remember_setting(setting.clone());
+            if preview {
+                self.pending.insert(setting.id.clone(), setting.clone());
+            }
+            settings.push(setting);
         }
         self.lighting_on = true;
+        if preview {
+            self.last_preview = Some(Instant::now());
+            return Ok(rgb_core::ApplyReport {
+                profile: "sync-all".into(),
+                results: settings
+                    .into_iter()
+                    .map(|setting| rgb_core::DeviceApplyResult {
+                        device_id: setting.id,
+                        backend: setting.backend,
+                        ok: true,
+                        message: "queued".into(),
+                    })
+                    .collect(),
+            });
+        }
         Ok(rgb_core::ApplyReport {
             profile: "sync-all".into(),
-            results,
+            results: self.engine.apply_settings(&settings),
         })
+    }
+
+    fn commit_setting(
+        &mut self,
+        setting: DeviceSetting,
+        preview: bool,
+        lighting_on: bool,
+    ) -> rgb_core::Result<rgb_core::engine::DeviceApplyResult> {
+        self.remember_setting(setting.clone());
+        self.lighting_on = lighting_on;
+        if preview {
+            self.pending.insert(setting.id.clone(), setting.clone());
+            self.last_preview = Some(Instant::now());
+            return Ok(rgb_core::DeviceApplyResult {
+                device_id: setting.id,
+                backend: setting.backend,
+                ok: true,
+                message: "queued".into(),
+            });
+        }
+        Ok(self.engine.apply_device_setting(&setting))
     }
 
     fn all_off(&mut self) -> rgb_core::Result<rgb_core::ApplyReport> {
@@ -559,16 +628,34 @@ impl DaemonRuntime {
         self.reload_and_reapply()
     }
 
-    fn set_brightness(&mut self, percent: u8) -> rgb_core::Result<rgb_core::ApplyReport> {
+    fn set_brightness(
+        &mut self,
+        percent: u8,
+        preview: bool,
+    ) -> rgb_core::Result<rgb_core::ApplyReport> {
         self.brightness = percent.min(100);
         let profile = match self.live.clone() {
             Some(profile) => profile,
             None => self.capture_profile("live")?,
         };
         self.live = Some(profile.clone());
-        let report = self.apply_live_profile(&profile)?;
         self.lighting_on = self.brightness > 0;
-        Ok(report)
+        if preview {
+            let scaled = if self.brightness == 100 {
+                profile.clone()
+            } else {
+                scale_profile(&profile, self.brightness)
+            };
+            for setting in scaled.devices.values() {
+                self.pending.insert(setting.id.clone(), setting.clone());
+            }
+            self.last_preview = Some(Instant::now());
+            return Ok(rgb_core::ApplyReport {
+                profile: profile.name,
+                results: Vec::new(),
+            });
+        }
+        self.apply_live_profile(&profile)
     }
 
     fn save_profile(
@@ -621,7 +708,7 @@ impl DaemonRuntime {
         zone: Option<&str>,
         effect: Effect,
     ) -> rgb_core::Result<DeviceSetting> {
-        let discovered = self.engine.discover_all();
+        let discovered = self.cached_devices();
         let matched = find_device(&discovered, device);
         let owner = matched
             .map(|d| d.backend)
@@ -848,6 +935,17 @@ pub async fn watch_backends(runtime: Arc<Mutex<DaemonRuntime>>) {
             rt.apply_late_backends();
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+pub async fn preview_loop(runtime: Arc<Mutex<DaemonRuntime>>) {
+    loop {
+        {
+            let mut rt = runtime.lock().await;
+            rt.flush_preview();
+            rt.verify_preview_if_settled();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(33)).await;
     }
 }
 

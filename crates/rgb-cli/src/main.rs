@@ -114,6 +114,7 @@ async fn main() -> anyhow::Result<()> {
             device,
             color,
             zone,
+            preview: false,
         },
         CommandKind::ImportLianli { path, save_as } => {
             DaemonRequest::ImportLianLi { path, save_as }
@@ -199,6 +200,7 @@ async fn run_smoke(
                 device: id.to_string(),
                 color: color.clone(),
                 zone: None,
+                preview: false,
             },
         )
         .await?
@@ -257,6 +259,7 @@ async fn run_smoke(
                     device: id.to_string(),
                     color: restore_g512.clone(),
                     zone: None,
+                    preview: false,
                 },
             )
             .await?;

@@ -7,9 +7,21 @@ use rgb_core::device::{BackendKind, DeviceId, DeviceMatch, DiscoveredDevice, Zon
 use rgb_core::effect::{DeviceSetting, Effect};
 use rgb_core::ownership::OwnershipTable;
 use rgb_core::{CoreError, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 use tracing::{debug, warn};
+
+static VERIFY_WRITES: AtomicBool = AtomicBool::new(true);
+
+/// Enable or skip OpenRGB read-back after writes. Live preview skips it.
+pub fn set_verify_writes(enabled: bool) {
+    VERIFY_WRITES.store(enabled, Ordering::SeqCst);
+}
+
+pub fn verify_writes_enabled() -> bool {
+    VERIFY_WRITES.load(Ordering::SeqCst)
+}
 
 /// OpenRGB SDK backend. Devices owned by G512 or Lian Li are excluded.
 pub struct OpenRgbBackend {
@@ -123,6 +135,9 @@ impl LightingBackend for OpenRgbBackend {
     }
 
     fn availability(&mut self) -> BackendAvailability {
+        if self.client.is_some() {
+            return BackendAvailability::up();
+        }
         match OpenRgbClient::connect(format!("{}:{}", self.host, self.port)) {
             Ok(client) => {
                 self.client = Some(client);
@@ -204,7 +219,11 @@ fn apply_to_controller(
             }
         }
     }
-    verify_write(backend, controller, &applied)
+    if verify_writes_enabled() {
+        verify_write(backend, controller, &applied)
+    } else {
+        Ok(())
+    }
 }
 
 struct AppliedWrite {

@@ -1,16 +1,16 @@
 use crate::tray::TrayFlags;
-use rgb_ui::{Client, UiModel};
+use rgb_core::ipc::DaemonRequest;
+use rgb_ui::{Client, UiModel, UiWorker};
 use eframe::egui::{self, Color32, RichText};
 use rgb_core::color::Rgb;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub struct MasterApp {
-    client: Client,
+    worker: UiWorker,
     model: UiModel,
     flags: Arc<TrayFlags>,
-    last_poll: Instant,
     show_window: bool,
     screenshot_window: Option<std::path::PathBuf>,
     screenshot_menu: Option<std::path::PathBuf>,
@@ -28,10 +28,9 @@ impl MasterApp {
         let mut model = UiModel::default();
         model.refresh(&client);
         Self {
-            client,
+            worker: UiWorker::spawn(client),
             model,
             flags,
-            last_poll: Instant::now(),
             show_window,
             screenshot_window,
             screenshot_menu,
@@ -50,11 +49,14 @@ impl eframe::App for MasterApp {
         if self.flags.open_window.swap(false, Ordering::SeqCst) {
             self.show_window = true;
         }
-        if self.last_poll.elapsed() > Duration::from_millis(800) {
-            self.model.refresh(&self.client);
-            self.last_poll = Instant::now();
+        let snapshot = self.worker.snapshot();
+        if let Some(state) = snapshot.state {
+            self.model.apply_state(state);
+        } else if let Some(err) = snapshot.error {
+            self.model.connected = false;
+            self.model.error = Some(err);
         }
-        ctx.request_repaint_after(Duration::from_millis(400));
+        ctx.request_repaint_after(Duration::from_millis(50));
 
         if self.screenshot_menu.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -112,7 +114,13 @@ impl MasterApp {
                 let mut color = rgb_to_color32(self.model.sync_color);
                 if ui.color_edit_button_srgba(&mut color).changed() {
                     self.model.sync_color = color32_to_rgb(color);
-                    let _ = self.client.sync_all(&self.model.sync_color.to_hex());
+                    self.worker.preview(
+                        "sync-all",
+                        DaemonRequest::SyncAll {
+                            color: self.model.sync_color.to_hex(),
+                            preview: true,
+                        },
+                    );
                 }
                 ui.separator();
                 let mut brightness = self.model.brightness as f32;
@@ -121,13 +129,19 @@ impl MasterApp {
                     .changed()
                 {
                     self.model.brightness = brightness as u8;
-                    let _ = self.client.brightness(self.model.brightness);
+                    self.worker.preview(
+                        "brightness",
+                        DaemonRequest::Brightness {
+                            percent: self.model.brightness,
+                            preview: true,
+                        },
+                    );
                 }
                 if ui.button("All off").clicked() {
-                    let _ = self.client.all_off();
+                    self.worker.send(DaemonRequest::AllOff);
                 }
                 if ui.button("All on").clicked() {
-                    let _ = self.client.all_on();
+                    self.worker.send(DaemonRequest::AllOn);
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -148,19 +162,23 @@ impl MasterApp {
                                 )
                                 .clicked()
                             {
-                                let _ = self.client.apply(&name);
+                                self.worker.send(DaemonRequest::Apply {
+                                    profile: name.clone(),
+                                });
                                 self.model.active_profile = Some(name);
                             }
                         }
                     });
                 ui.text_edit_singleline(&mut self.model.save_name);
                 if ui.button("Save profile").clicked() {
-                    let _ = self.client.save_profile(&self.model.save_name, None);
-                    self.model.refresh(&self.client);
+                    self.worker.send(DaemonRequest::SaveProfile {
+                        name: self.model.save_name.clone(),
+                        profile: None,
+                    });
                 }
                 if ui.button("Reload").clicked() {
                     if let Some(name) = self.model.active_profile.clone() {
-                        let _ = self.client.apply(&name);
+                        self.worker.send(DaemonRequest::Apply { profile: name });
                     }
                 }
             });
@@ -216,11 +234,15 @@ impl MasterApp {
                     });
                 if mode != view.mode {
                     let color = view.color.to_hex();
-                    let _ = self.client.set_effect(
-                        view.device.id.as_str(),
-                        view.selected_zone.as_deref(),
-                        &mode,
-                        Some(&color),
+                    self.worker.preview(
+                        format!("effect:{}", view.device.id),
+                        DaemonRequest::SetEffect {
+                            device: view.device.id.to_string(),
+                            zone: view.selected_zone.clone(),
+                            mode: mode.clone(),
+                            color: Some(color),
+                            preview: true,
+                        },
                     );
                     if let Some(selected) = self.model.selected_device_mut() {
                         selected.mode = mode;
@@ -232,10 +254,18 @@ impl MasterApp {
                 let mut color = rgb_to_color32(view.color);
                 if ui.color_edit_button_srgba(&mut color).changed() {
                     let rgb = color32_to_rgb(color);
-                    let _ = self.client.set_color(
-                        view.device.id.as_str(),
-                        &rgb.to_hex(),
-                        view.selected_zone.as_deref(),
+                    self.worker.preview(
+                        format!(
+                            "color:{}:{}",
+                            view.device.id,
+                            view.selected_zone.as_deref().unwrap_or("All")
+                        ),
+                        DaemonRequest::SetColor {
+                            device: view.device.id.to_string(),
+                            color: rgb.to_hex(),
+                            zone: view.selected_zone.clone(),
+                            preview: true,
+                        },
                     );
                     if let Some(selected) = self.model.selected_device_mut() {
                         selected.color = rgb;
@@ -260,10 +290,14 @@ impl MasterApp {
                         .changed()
                     {
                         let rgb = color32_to_rgb(color);
-                        let _ = self.client.set_color(
-                            view.device.id.as_str(),
-                            &rgb.to_hex(),
-                            Some(&zone.name),
+                        self.worker.preview(
+                            format!("color:{}:{}", view.device.id, zone.name),
+                            DaemonRequest::SetColor {
+                                device: view.device.id.to_string(),
+                                color: rgb.to_hex(),
+                                zone: Some(zone.name.clone()),
+                                preview: true,
+                            },
                         );
                     }
                 });

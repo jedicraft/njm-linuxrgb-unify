@@ -60,6 +60,8 @@ impl UiModel {
             .devices
             .get(self.selected)
             .map(|d| d.device.id.to_string());
+        let reset_preview = self.active_profile != state.status.active_profile
+            || self.lighting_on != state.lighting_on;
         self.connected = true;
         self.error = None;
         self.backends = state.status.backends;
@@ -67,18 +69,31 @@ impl UiModel {
         self.active_profile = state.status.active_profile;
         self.brightness = state.brightness;
         self.lighting_on = state.lighting_on;
+        let previous: Vec<DeviceView> = if reset_preview {
+            Vec::new()
+        } else {
+            self.devices.clone()
+        };
         self.devices = state
             .devices
             .into_iter()
             .map(|device| {
-                let mode = device
-                    .active_mode
-                    .clone()
+                let prior = previous
+                    .iter()
+                    .find(|view| view.device.id.as_str() == device.id.as_str());
+                let mode = prior
+                    .map(|view| view.mode.clone())
+                    .or_else(|| device.active_mode.clone())
                     .or_else(|| device.modes.first().cloned())
                     .unwrap_or_else(|| "Static".into());
                 DeviceView {
-                    color: device.color.unwrap_or(self.sync_color),
-                    selected_zone: device.zones.first().map(|z| z.name.clone()),
+                    color: prior
+                        .map(|view| view.color)
+                        .or(device.color)
+                        .unwrap_or(self.sync_color),
+                    selected_zone: prior
+                        .and_then(|view| view.selected_zone.clone())
+                        .or_else(|| device.zones.first().map(|z| z.name.clone())),
                     mode,
                     device,
                 }
