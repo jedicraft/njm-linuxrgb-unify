@@ -42,6 +42,9 @@ struct Args {
     /// Open the Cooling tab.
     #[arg(long, default_value_t = false)]
     cooling: bool,
+    /// Screenshot view: dashboard, lighting, device, cooling, or curve.
+    #[arg(long)]
+    screenshot_view: Option<String>,
     /// Internal: this `--window` was spawned by the tray and must not delegate back.
     #[arg(long, default_value_t = false, hide = true)]
     from_tray: bool,
@@ -76,6 +79,7 @@ fn main() -> eframe::Result<()> {
             args.screenshot_menu,
             args.cooling,
             RaiseRequest::new(),
+            args.screenshot_view,
         );
     }
 
@@ -136,7 +140,7 @@ fn run_window_process(socket: PathBuf, cooling: bool) -> eframe::Result<()> {
         }
     };
     tracing::info!("control window open");
-    let result = run_window(Client::new(socket), None, None, cooling, raise);
+    let result = run_window(Client::new(socket), None, None, cooling, raise, None);
     tracing::info!("control window close");
     result
 }
@@ -234,7 +238,10 @@ fn raise_or_replace_existing(token: Option<String>, cooling: bool) -> bool {
             false
         }
         ExistingWindowDecision::ReplaceDifferentBinary => {
-            tracing::warn!(pid, "control window is a different or replaced binary; replacing holder");
+            tracing::warn!(
+                pid,
+                "control window is a different or replaced binary; replacing holder"
+            );
             replace_window_holder(pid);
             false
         }
@@ -247,7 +254,11 @@ fn reap_unusable_window() {
     };
     if let Some((pid, decision)) = inspect_window_holder(&current) {
         if decision != ExistingWindowDecision::Raise {
-            tracing::warn!(pid, ?decision, "reaping leftover control window at tray start");
+            tracing::warn!(
+                pid,
+                ?decision,
+                "reaping leftover control window at tray start"
+            );
             replace_window_holder(pid);
         }
     }
@@ -260,9 +271,7 @@ fn spawn_window_child(
 ) -> std::io::Result<Child> {
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
-    command
-        .arg("--window")
-        .arg("--from-tray");
+    command.arg("--window").arg("--from-tray");
     if cooling {
         command.arg("--cooling");
     }
@@ -340,6 +349,7 @@ fn run_window(
     screenshot_menu: Option<PathBuf>,
     cooling: bool,
     raise: RaiseRequest,
+    screenshot_view: Option<String>,
 ) -> eframe::Result<()> {
     let (icon_w, icon_h, icon_rgba) = crate::icon::rgba_icon_sized(64);
     let icon = egui::IconData {
@@ -348,8 +358,8 @@ fn run_window(
         height: icon_h as u32,
     };
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1180.0, 780.0])
-        .with_min_inner_size([960.0, 640.0])
+        .with_inner_size([1280.0, 860.0])
+        .with_min_inner_size([1024.0, 700.0])
         .with_title("rgb-master")
         .with_app_id(APP_ID)
         .with_visible(true)
@@ -376,17 +386,32 @@ fn run_window(
     eframe::run_native(
         APP_ID,
         options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            rgb_ui::theme::apply(&cc.egui_ctx);
+            let parsed_view = screenshot_view
+                .as_deref()
+                .and_then(app::ScreenshotView::parse);
+            let tab = if cooling
+                || matches!(
+                    parsed_view,
+                    Some(app::ScreenshotView::Cooling | app::ScreenshotView::Curve)
+                ) {
+                app::AppTab::Cooling
+            } else if matches!(
+                parsed_view,
+                Some(app::ScreenshotView::Lighting | app::ScreenshotView::Device)
+            ) {
+                app::AppTab::Lighting
+            } else {
+                app::AppTab::Dashboard
+            };
             Ok(Box::new(MasterApp::new(
                 client,
                 screenshot_window,
                 screenshot_menu,
-                if cooling {
-                    app::AppTab::Cooling
-                } else {
-                    app::AppTab::Lighting
-                },
+                tab,
                 raise,
+                parsed_view,
             )))
         }),
     )

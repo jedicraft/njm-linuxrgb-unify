@@ -1,3 +1,5 @@
+use crate::theme::{self, ACCENT_HOVER, MUTED, PUMP, TEXT, WARN};
+use crate::widgets::{self, card_frame, duty_bar, rpm_gauge};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use rgb_coolercontrol::{
     ChannelLive, ChannelMode, CoolingSession, CoolingSnapshot, SessionPhase, TempSource,
@@ -22,6 +24,16 @@ pub struct CoolingView {
     pub dragging: Option<usize>,
     pub synced_selection: Option<usize>,
     pub password_focus_requested: bool,
+    pub checked: Vec<String>,
+    pub pending_pump: Option<PendingPumpApply>,
+    pub demo: bool,
+    pub focus_curve: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingPumpApply {
+    pub targets: Vec<(String, String, String)>,
+    pub mode: ChannelMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +61,10 @@ impl Default for CoolingView {
             dragging: None,
             synced_selection: None,
             password_focus_requested: false,
+            checked: Vec::new(),
+            pending_pump: None,
+            demo: false,
+            focus_curve: false,
         }
     }
 }
@@ -171,6 +187,64 @@ impl CoolingWorker {
     }
 }
 
+pub fn channel_key(channel: &ChannelLive) -> String {
+    format!("{}/{}", channel.device_uid, channel.channel)
+}
+
+pub fn is_pump(channel: &ChannelLive) -> bool {
+    let hay = format!(
+        "{} {} {}",
+        channel.label, channel.channel, channel.device_name
+    )
+    .to_ascii_lowercase();
+    hay.contains("pump")
+}
+
+pub fn live_mode(channel: &ChannelLive) -> ModeDraft {
+    if let Some(setting) = &channel.setting {
+        if setting.speed_fixed.is_some() {
+            return ModeDraft::Fixed;
+        }
+        if channel.owned_profile.is_some() {
+            return ModeDraft::Curve;
+        }
+        if setting.profile_uid.as_deref() == Some("0") || setting.profile_uid.is_none() {
+            return ModeDraft::Bios;
+        }
+        return ModeDraft::Curve;
+    }
+    ModeDraft::Bios
+}
+
+pub fn mode_label(mode: ModeDraft) -> &'static str {
+    match mode {
+        ModeDraft::Bios => "BIOS / unmanaged",
+        ModeDraft::Fixed => "Fixed",
+        ModeDraft::Curve => "Curve",
+    }
+}
+
+pub fn pump_needs_warning(channel: &ChannelLive, mode: &ChannelMode) -> bool {
+    if !is_pump(channel) {
+        return false;
+    }
+    match mode {
+        ChannelMode::Fixed { duty } => *duty < 60,
+        ChannelMode::Curve { .. } => true,
+        ChannelMode::Bios => false,
+    }
+}
+
+pub fn key_temp<'a>(
+    temps: &'a [rgb_coolercontrol::TempLive],
+    needles: &[&str],
+) -> Option<&'a rgb_coolercontrol::TempLive> {
+    temps.iter().find(|temp| {
+        let hay = format!("{} {} {}", temp.device_name, temp.label, temp.name).to_ascii_lowercase();
+        needles.iter().any(|needle| hay.contains(needle))
+    })
+}
+
 fn sync_selection(view: &mut CoolingView, live: &CoolingSnapshot) {
     if live.channels.is_empty() {
         view.selected = 0;
@@ -216,23 +290,28 @@ fn sync_selection(view: &mut CoolingView, live: &CoolingSnapshot) {
 }
 
 pub fn draw_cooling(ui: &mut egui::Ui, worker: &CoolingWorker, view: &mut CoolingView) {
-    let latest = worker.view();
-    view.phase = latest.phase;
-    view.snapshot = latest.snapshot;
-    if latest.error.is_some() {
-        view.error = latest.error;
-    }
-    if latest.password.is_empty() && matches!(view.phase, SessionPhase::Ready) {
-        view.password.clear();
+    if !view.demo {
+        let latest = worker.view();
+        view.phase = latest.phase;
+        view.snapshot = latest.snapshot;
+        if latest.error.is_some() {
+            view.error = latest.error;
+        }
+        if latest.password.is_empty() && matches!(view.phase, SessionPhase::Ready) {
+            view.password.clear();
+        }
     }
 
-    ui.heading("Cooling");
-    ui.small("CoolerControl remains the only process that drives fan hardware. rgb-master never writes PWM.");
-    ui.separator();
+    widgets::section_title(ui, "Cooling");
+    widgets::muted(
+        ui,
+        "CoolerControl remains the only process that drives fan hardware. rgb-master never writes PWM.",
+    );
+    ui.add_space(theme::SPACE_SM);
 
     match &view.phase {
         SessionPhase::Unavailable { reason } => {
-            ui.colored_label(Color32::from_rgb(230, 190, 80), reason);
+            ui.colored_label(WARN, reason);
             ui.label("Lighting continues to work while CoolerControl is unavailable.");
             return;
         }
@@ -265,7 +344,9 @@ pub fn draw_cooling(ui: &mut egui::Ui, worker: &CoolingWorker, view: &mut Coolin
                 }
             });
             if view.password.is_empty() {
-                ui.small("The password is hidden as you type. Nothing is stored except an access token.");
+                ui.small(
+                    "The password is hidden as you type. Nothing is stored except an access token.",
+                );
             } else {
                 ui.small(format!(
                     "{} character{} entered",
@@ -275,7 +356,7 @@ pub fn draw_cooling(ui: &mut egui::Ui, worker: &CoolingWorker, view: &mut Coolin
             }
             ui.small("Use the same password as the CoolerControl web UI. rgb-master stores only an access token.");
             if let Some(err) = &view.error {
-                ui.colored_label(Color32::LIGHT_RED, err);
+                ui.colored_label(theme::DANGER, err);
             }
             return;
         }
@@ -283,7 +364,7 @@ pub fn draw_cooling(ui: &mut egui::Ui, worker: &CoolingWorker, view: &mut Coolin
     }
 
     if let Some(err) = &view.error {
-        ui.colored_label(Color32::LIGHT_RED, err);
+        ui.colored_label(theme::DANGER, err);
     }
 
     let Some(snapshot) = view.snapshot.clone() else {
@@ -308,53 +389,188 @@ pub fn draw_cooling(ui: &mut egui::Ui, worker: &CoolingWorker, view: &mut Coolin
                 }
                 view.temp_source = profile.temp_source.clone();
             } else {
-                view.mode = ModeDraft::Bios;
+                view.mode = live_mode(channel);
             }
             view.synced_selection = Some(view.selected);
         }
     }
 
-    ui.columns(2, |columns| {
-        columns[0].label("Temperatures");
-        for temp in &snapshot.temps {
-            columns[0].label(format!(
-                "{} · {}: {:.1} °C",
-                temp.device_name, temp.label, temp.temp
-            ));
-        }
-        columns[0].separator();
-        columns[0].label("Channels");
-        for (idx, channel) in snapshot.channels.iter().enumerate() {
-            let rpm = channel
-                .rpm
-                .map(|value| format!("{value} rpm"))
-                .unwrap_or_else(|| "— rpm".into());
-            let duty = channel
-                .duty
-                .map(|value| format!("{value:.0}%"))
-                .unwrap_or_else(|| "—".into());
-            let label = format!(
-                "{} · {}  {rpm}  {duty}",
-                channel.device_name, channel.label
-            );
-            if columns[0]
-                .selectable_label(view.selected == idx, label)
-                .clicked()
-            {
-                view.selected = idx;
-                view.synced_selection = None;
+    draw_temps(ui, &snapshot);
+    ui.add_space(theme::SPACE_SM);
+    draw_bulk_bar(ui, worker, view, &snapshot);
+    ui.add_space(theme::SPACE_SM);
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        if view.focus_curve {
+            if let Some(channel) = snapshot.channels.get(view.selected).cloned() {
+                draw_channel_editor(ui, worker, view, &snapshot, &channel);
+            }
+            ui.add_space(theme::SPACE_MD);
+            draw_channel_cards(ui, view, &snapshot);
+        } else {
+            draw_channel_cards(ui, view, &snapshot);
+            ui.add_space(theme::SPACE_MD);
+            if let Some(channel) = snapshot.channels.get(view.selected).cloned() {
+                draw_channel_editor(ui, worker, view, &snapshot, &channel);
             }
         }
-        if snapshot.channels.is_empty() {
-            columns[0].label("No controllable fan channels reported.");
-        }
-
-        let Some(channel) = snapshot.channels.get(view.selected).cloned() else {
-            columns[1].label("Select a channel.");
-            return;
-        };
-        draw_channel_editor(&mut columns[1], worker, view, &snapshot, &channel);
     });
+
+    draw_pump_confirm(ui, worker, view);
+}
+
+fn draw_temps(ui: &mut egui::Ui, snapshot: &CoolingSnapshot) {
+    theme::panel_frame().show(ui, |ui| {
+        widgets::section_title(ui, "Temperatures");
+        ui.horizontal_wrapped(|ui| {
+            if snapshot.temps.is_empty() {
+                widgets::muted(ui, "No temperatures reported.");
+            }
+            for temp in &snapshot.temps {
+                theme::raised_frame()
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&temp.label).strong());
+                        ui.label(format!("{:.1} °C", temp.temp));
+                        ui.small(&temp.device_name);
+                    });
+            }
+        });
+    });
+}
+
+fn draw_bulk_bar(
+    ui: &mut egui::Ui,
+    worker: &CoolingWorker,
+    view: &mut CoolingView,
+    snapshot: &CoolingSnapshot,
+) {
+    theme::panel_frame().show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{} selected", view.checked.len()));
+            if ui.button("Select all").clicked() {
+                view.checked = snapshot.channels.iter().map(channel_key).collect();
+            }
+            if ui.button("Clear").clicked() {
+                view.checked.clear();
+            }
+            ui.separator();
+            ui.label("Apply to selected");
+            if ui.button("BIOS / unmanaged").clicked() {
+                request_apply(worker, view, snapshot, ChannelMode::Bios);
+            }
+            ui.add(egui::Slider::new(&mut view.duty_draft, 0..=100).text("duty %"));
+            if ui.button("Fixed duty").clicked() {
+                request_apply(
+                    worker,
+                    view,
+                    snapshot,
+                    ChannelMode::Fixed {
+                        duty: view.duty_draft,
+                    },
+                );
+            }
+            if ui.button("Curve").clicked() {
+                if let Some(temp_source) = view.temp_source.clone() {
+                    request_apply(
+                        worker,
+                        view,
+                        snapshot,
+                        ChannelMode::Curve {
+                            temp_source,
+                            points: view.curve_points.clone(),
+                        },
+                    );
+                }
+            }
+        });
+    });
+}
+
+fn draw_channel_cards(ui: &mut egui::Ui, view: &mut CoolingView, snapshot: &CoolingSnapshot) {
+    widgets::section_title(ui, "Fans and pumps");
+    widgets::muted(
+        ui,
+        "Every CoolerControl channel is listed, including 0 RPM and unmanaged headers.",
+    );
+    if snapshot.channels.is_empty() {
+        ui.label("No fan or pump channels reported.");
+        return;
+    }
+    let card_w = 250.0;
+    let cols = ((ui.available_width() / (card_w + 16.0)).floor() as usize).max(1);
+    egui::Grid::new("fan-cards")
+        .num_columns(cols)
+        .spacing([12.0, 12.0])
+        .min_col_width(card_w)
+        .show(ui, |ui| {
+            for (idx, channel) in snapshot.channels.iter().enumerate() {
+                ui.vertical(|ui| {
+                    ui.set_width(card_w);
+                    draw_fan_card(ui, view, idx, channel);
+                });
+                if (idx + 1) % cols == 0 {
+                    ui.end_row();
+                }
+            }
+        });
+}
+
+fn draw_fan_card(ui: &mut egui::Ui, view: &mut CoolingView, idx: usize, channel: &ChannelLive) {
+    let key = channel_key(channel);
+    let selected = view.selected == idx;
+    let pump = is_pump(channel);
+    let response = card_frame(selected).show(ui, |ui| {
+        ui.set_width(222.0);
+        ui.horizontal(|ui| {
+            let mut checked = view.checked.iter().any(|item| item == &key);
+            if ui.checkbox(&mut checked, "").changed() {
+                if checked {
+                    if !view.checked.iter().any(|item| item == &key) {
+                        view.checked.push(key.clone());
+                    }
+                } else {
+                    view.checked.retain(|item| item != &key);
+                }
+            }
+            ui.vertical(|ui| {
+                ui.label(RichText::new(&channel.label).size(16.0).strong());
+                ui.small(format!("{} · {}", channel.device_name, channel.channel));
+            });
+            if pump {
+                ui.label(RichText::new("PUMP").color(PUMP).strong());
+            }
+        });
+        ui.horizontal(|ui| {
+            rpm_gauge(ui, channel.rpm, 3000);
+            ui.vertical(|ui| {
+                ui.set_min_width(110.0);
+                ui.label(format!(
+                    "{} RPM",
+                    channel
+                        .rpm
+                        .map(|rpm| rpm.to_string())
+                        .unwrap_or_else(|| "—".into())
+                ));
+                ui.label(format!(
+                    "Duty {}",
+                    channel
+                        .duty
+                        .map(|duty| format!("{duty:.0}%"))
+                        .unwrap_or_else(|| "—".into())
+                ));
+                ui.label(mode_label(live_mode(channel)));
+                if !channel.controllable {
+                    ui.small("Monitor only");
+                }
+            });
+        });
+        duty_bar(ui, channel.duty);
+    });
+    if response.response.interact(Sense::click()).clicked() {
+        view.selected = idx;
+        view.synced_selection = None;
+    }
 }
 
 fn draw_channel_editor(
@@ -364,138 +580,310 @@ fn draw_channel_editor(
     snapshot: &CoolingSnapshot,
     channel: &ChannelLive,
 ) {
-    ui.heading(format!("{} · {}", channel.device_name, channel.channel));
-    ui.horizontal(|ui| {
-        ui.label("Friendly name");
-        ui.text_edit_singleline(&mut view.name_draft);
-        if ui.button("Save name").clicked() {
-            worker.rename(
+    theme::panel_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            widgets::section_title(ui, &channel.label);
+            if is_pump(channel) {
+                ui.label(RichText::new("PUMP").color(PUMP).strong());
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Friendly name");
+            ui.text_edit_singleline(&mut view.name_draft);
+            if ui.button("Save name").clicked() {
+                if view.demo {
+                    view.error = None;
+                } else {
+                    worker.rename(
+                        channel.device_uid.clone(),
+                        channel.channel.clone(),
+                        view.name_draft.clone(),
+                    );
+                }
+            }
+        });
+        if is_pump(channel) {
+            ui.colored_label(
+                WARN,
+                "This channel is a pump. Keep it at 60% or higher unless you know the loop can take less.",
+            );
+        }
+        if !channel.controllable {
+            ui.label("This channel is monitor-only.");
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut view.mode, ModeDraft::Bios, "BIOS / unmanaged");
+            ui.selectable_value(&mut view.mode, ModeDraft::Fixed, "Fixed duty");
+            ui.selectable_value(&mut view.mode, ModeDraft::Curve, "Curve");
+        });
+        match view.mode {
+            ModeDraft::Bios => {
+                ui.label("Returns the header to firmware control, or CoolerControl unmanaged if reset is unavailable.");
+                if ui.button("Apply BIOS / unmanaged").clicked() {
+                    request_apply_one(worker, view, channel, ChannelMode::Bios);
+                }
+            }
+            ModeDraft::Fixed => {
+                ui.add(
+                    egui::Slider::new(&mut view.duty_draft, channel.min_duty..=channel.max_duty)
+                        .text("duty %"),
+                );
+                if ui.button("Apply fixed duty").clicked() {
+                    request_apply_one(
+                        worker,
+                        view,
+                        channel,
+                        ChannelMode::Fixed {
+                            duty: view.duty_draft,
+                        },
+                    );
+                }
+            }
+            ModeDraft::Curve => {
+                ui.horizontal(|ui| {
+                    ui.label("Temp source");
+                    let selected = view
+                        .temp_source
+                        .as_ref()
+                        .map(|source| format!("{}:{}", source.device_uid, source.temp_name))
+                        .unwrap_or_else(|| "(none)".into());
+                    egui::ComboBox::from_id_salt("temp-source")
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for temp in &snapshot.temps {
+                                let source = TempSource {
+                                    device_uid: temp.device_uid.clone(),
+                                    temp_name: temp.name.clone(),
+                                };
+                                let label = format!("{} · {}", temp.device_name, temp.label);
+                                ui.selectable_value(&mut view.temp_source, Some(source), label);
+                            }
+                        });
+                });
+                draw_curve_editor(ui, view, snapshot);
+                ui.horizontal(|ui| {
+                    if ui.button("Add point").clicked() {
+                        view.curve_points.push((60.0, 60));
+                        view.curve_points.sort_by(|a, b| {
+                            a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                    }
+                    if ui.button("Remove last").clicked() && view.curve_points.len() > 2 {
+                        view.curve_points.pop();
+                    }
+                    if ui.button("Apply curve").clicked() {
+                        if let Some(temp_source) = view.temp_source.clone() {
+                            request_apply_one(
+                                worker,
+                                view,
+                                channel,
+                                ChannelMode::Curve {
+                                    temp_source,
+                                    points: view.curve_points.clone(),
+                                },
+                            );
+                        }
+                    }
+                });
+                ui.small("Drag points to edit the Graph profile. rgb-master only writes profiles whose names start with rgb-master:.");
+            }
+        }
+    });
+}
+
+fn request_apply_one(
+    worker: &CoolingWorker,
+    view: &mut CoolingView,
+    channel: &ChannelLive,
+    mode: ChannelMode,
+) {
+    if pump_needs_warning(channel, &mode) {
+        view.pending_pump = Some(PendingPumpApply {
+            targets: vec![(
                 channel.device_uid.clone(),
                 channel.channel.clone(),
-                view.name_draft.clone(),
-            );
-        }
-    });
-    ui.label(format!(
-        "Live: {}  {}",
-        channel
-            .rpm
-            .map(|rpm| format!("{rpm} rpm"))
-            .unwrap_or_else(|| "no rpm".into()),
-        channel
-            .duty
-            .map(|duty| format!("{duty:.0}% duty"))
-            .unwrap_or_else(|| "no duty".into())
-    ));
-    if !channel.controllable {
-        ui.label("This channel is monitor-only.");
+                channel.label.clone(),
+            )],
+            mode,
+        });
         return;
     }
-    ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(&mut view.mode, ModeDraft::Bios, "BIOS / unmanaged");
-        ui.selectable_value(&mut view.mode, ModeDraft::Fixed, "Fixed duty");
-        ui.selectable_value(&mut view.mode, ModeDraft::Curve, "Curve");
-    });
-    match view.mode {
-        ModeDraft::Bios => {
-            ui.label("Returns the header to firmware control, or CoolerControl unmanaged if reset is unavailable.");
-            if ui.button("Apply BIOS / unmanaged").clicked() {
-                worker.apply(
-                    channel.device_uid.clone(),
-                    channel.channel.clone(),
-                    ChannelMode::Bios,
-                );
-            }
-        }
-        ModeDraft::Fixed => {
-            ui.add(
-                egui::Slider::new(&mut view.duty_draft, channel.min_duty..=channel.max_duty)
-                    .text("duty %"),
-            );
-            if ui.button("Apply fixed duty").clicked() {
-                worker.apply(
-                    channel.device_uid.clone(),
-                    channel.channel.clone(),
-                    ChannelMode::Fixed {
-                        duty: view.duty_draft,
-                    },
-                );
-            }
-        }
-        ModeDraft::Curve => {
-            ui.horizontal(|ui| {
-                ui.label("Temp source");
-                let selected = view
-                    .temp_source
-                    .as_ref()
-                    .map(|source| format!("{}:{}", source.device_uid, source.temp_name))
-                    .unwrap_or_else(|| "(none)".into());
-                egui::ComboBox::from_id_salt("temp-source")
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        for temp in &snapshot.temps {
-                            let source = TempSource {
-                                device_uid: temp.device_uid.clone(),
-                                temp_name: temp.name.clone(),
-                            };
-                            let label = format!("{} · {}", temp.device_name, temp.label);
-                            ui.selectable_value(&mut view.temp_source, Some(source), label);
-                        }
-                    });
-            });
-            draw_curve_editor(ui, view);
-            ui.horizontal(|ui| {
-                if ui.button("Add point").clicked() {
-                    view.curve_points.push((60.0, 60));
-                    view.curve_points
-                        .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                }
-                if ui.button("Remove last").clicked() && view.curve_points.len() > 2 {
-                    view.curve_points.pop();
-                }
-                if ui.button("Apply curve").clicked() {
-                    if let Some(temp_source) = view.temp_source.clone() {
-                        worker.apply(
-                            channel.device_uid.clone(),
-                            channel.channel.clone(),
-                            ChannelMode::Curve {
-                                temp_source,
-                                points: view.curve_points.clone(),
-                            },
-                        );
-                    }
-                }
-            });
-            ui.small("Drag points to edit the Graph profile. rgb-master only writes profiles whose names start with rgb-master:.");
-        }
+    apply_now(worker, view, &channel.device_uid, &channel.channel, mode);
+}
+
+fn request_apply(
+    worker: &CoolingWorker,
+    view: &mut CoolingView,
+    snapshot: &CoolingSnapshot,
+    mode: ChannelMode,
+) {
+    let targets: Vec<ChannelLive> = snapshot
+        .channels
+        .iter()
+        .filter(|channel| view.checked.iter().any(|key| key == &channel_key(channel)))
+        .cloned()
+        .collect();
+    if targets.is_empty() {
+        view.error = Some("Select one or more fan cards first.".into());
+        return;
+    }
+    let risky: Vec<_> = targets
+        .iter()
+        .filter(|channel| pump_needs_warning(channel, &mode))
+        .map(|channel| {
+            (
+                channel.device_uid.clone(),
+                channel.channel.clone(),
+                channel.label.clone(),
+            )
+        })
+        .collect();
+    if !risky.is_empty() {
+        view.pending_pump = Some(PendingPumpApply {
+            targets: targets
+                .iter()
+                .map(|channel| {
+                    (
+                        channel.device_uid.clone(),
+                        channel.channel.clone(),
+                        channel.label.clone(),
+                    )
+                })
+                .collect(),
+            mode,
+        });
+        return;
+    }
+    for channel in targets {
+        apply_now(
+            worker,
+            view,
+            &channel.device_uid,
+            &channel.channel,
+            mode.clone(),
+        );
     }
 }
 
-fn draw_curve_editor(ui: &mut egui::Ui, view: &mut CoolingView) {
-    let size = Vec2::new(420.0, 220.0);
+fn apply_now(
+    worker: &CoolingWorker,
+    view: &mut CoolingView,
+    device_uid: &str,
+    channel: &str,
+    mode: ChannelMode,
+) {
+    if view.demo {
+        return;
+    }
+    worker.apply(device_uid.to_string(), channel.to_string(), mode);
+}
+
+fn draw_pump_confirm(ui: &mut egui::Ui, worker: &CoolingWorker, view: &mut CoolingView) {
+    let Some(pending) = view.pending_pump.clone() else {
+        return;
+    };
+    egui::Window::new("Pump warning")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ui.ctx(), |ui| {
+            ui.label("A selected channel is a pump.");
+            ui.label("Setting a pump below 60% fixed duty, or onto a curve, can starve the loop.");
+            for (_, _, label) in &pending.targets {
+                ui.label(format!("• {label}"));
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    view.pending_pump = None;
+                }
+                if ui.button("Apply anyway").clicked() {
+                    for (device_uid, channel, _) in &pending.targets {
+                        apply_now(worker, view, device_uid, channel, pending.mode.clone());
+                    }
+                    view.pending_pump = None;
+                }
+            });
+        });
+}
+
+fn draw_curve_editor(ui: &mut egui::Ui, view: &mut CoolingView, snapshot: &CoolingSnapshot) {
+    let size = Vec2::new(ui.available_width().max(520.0), 320.0);
     let (response, painter) = ui.allocate_painter(size, Sense::click_and_drag());
-    let rect = response.rect;
-    painter.rect_filled(rect, 4.0, Color32::from_gray(24));
+    let rect = response.rect.shrink(28.0);
+    painter.rect_filled(response.rect, 8.0, Color32::from_rgb(0x10, 0x0E, 0x14));
     painter.rect_stroke(
-        rect,
-        4.0,
-        Stroke::new(1.0_f32, Color32::from_gray(80)),
+        response.rect,
+        8.0,
+        Stroke::new(1.0_f32, theme::BORDER),
         egui::StrokeKind::Inside,
     );
     let temp_min = 20.0;
     let temp_max = 100.0;
+    for step in 0..=8 {
+        let duty = step * 12;
+        let y = rect.bottom() - (duty as f32 / 100.0) * rect.height();
+        painter.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            Stroke::new(1.0_f32, Color32::from_gray(40)),
+        );
+        painter.text(
+            Pos2::new(rect.left() - 6.0, y),
+            egui::Align2::RIGHT_CENTER,
+            format!("{duty}"),
+            egui::FontId::proportional(11.0),
+            MUTED,
+        );
+    }
+    for step in 0..=8 {
+        let temp = temp_min + (temp_max - temp_min) * (step as f64 / 8.0);
+        let x =
+            rect.left() + ((temp - temp_min) / (temp_max - temp_min) * rect.width() as f64) as f32;
+        painter.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            Stroke::new(1.0_f32, Color32::from_gray(40)),
+        );
+        painter.text(
+            Pos2::new(x, rect.bottom() + 6.0),
+            egui::Align2::CENTER_TOP,
+            format!("{temp:.0}°"),
+            egui::FontId::proportional(11.0),
+            MUTED,
+        );
+    }
     let to_screen = |temp: f64, duty: u8| {
-        let x = rect.left()
-            + ((temp - temp_min) / (temp_max - temp_min) * rect.width() as f64) as f32;
+        let x =
+            rect.left() + ((temp - temp_min) / (temp_max - temp_min) * rect.width() as f64) as f32;
         let y = rect.bottom() - (duty as f32 / 100.0) * rect.height();
         Pos2::new(x, y)
     };
     let from_screen = |pos: Pos2| {
         let temp = temp_min
             + ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64 * (temp_max - temp_min);
-        let duty = (((rect.bottom() - pos.y) / rect.height()).clamp(0.0, 1.0) * 100.0).round() as u8;
+        let duty =
+            (((rect.bottom() - pos.y) / rect.height()).clamp(0.0, 1.0) * 100.0).round() as u8;
         (temp, duty)
     };
+    if let Some(source) = &view.temp_source {
+        if let Some(temp) = snapshot
+            .temps
+            .iter()
+            .find(|temp| temp.device_uid == source.device_uid && temp.name == source.temp_name)
+        {
+            let x = to_screen(temp.temp, 0).x;
+            painter.line_segment(
+                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                Stroke::new(2.0_f32, WARN),
+            );
+            painter.text(
+                Pos2::new(x + 4.0, rect.top() + 4.0),
+                egui::Align2::LEFT_TOP,
+                format!("{:.1} °C", temp.temp),
+                egui::FontId::proportional(12.0),
+                WARN,
+            );
+        }
+    }
     if view.curve_points.len() >= 2 {
         let points: Vec<Pos2> = view
             .curve_points
@@ -504,13 +892,19 @@ fn draw_curve_editor(ui: &mut egui::Ui, view: &mut CoolingView) {
             .collect();
         painter.add(egui::Shape::line(
             points,
-            Stroke::new(2.0_f32, Color32::from_rgb(80, 180, 255)),
+            Stroke::new(2.5_f32, ACCENT_HOVER),
         ));
     }
-    for (idx, (temp, duty)) in view.curve_points.iter().enumerate() {
+    for (temp, duty) in &view.curve_points {
         let center = to_screen(*temp, *duty);
-        painter.circle_filled(center, 6.0, Color32::from_rgb(255, 200, 80));
-        let _ = idx;
+        painter.circle_filled(center, 7.0, Color32::from_rgb(255, 200, 80));
+        painter.text(
+            center + egui::vec2(0.0, -12.0),
+            egui::Align2::CENTER_BOTTOM,
+            format!("{temp:.0}° / {duty}%"),
+            egui::FontId::proportional(11.0),
+            TEXT,
+        );
     }
     if response.drag_started() {
         if let Some(pos) = response.interact_pointer_pos() {
@@ -551,4 +945,62 @@ fn nearest_point(
         .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
         .filter(|(_, dist)| *dist < 18.0)
         .map(|(idx, _)| idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rgb_coolercontrol::ChannelSetting;
+
+    fn channel(label: &str, name: &str) -> ChannelLive {
+        ChannelLive {
+            device_uid: "dev".into(),
+            device_name: "nct6798".into(),
+            channel: name.into(),
+            label: label.into(),
+            rpm: Some(0),
+            duty: Some(0.0),
+            controllable: true,
+            min_duty: 0,
+            max_duty: 100,
+            setting: Some(ChannelSetting {
+                channel_name: name.into(),
+                speed_fixed: None,
+                profile_uid: Some("0".into()),
+            }),
+            owned_profile: None,
+        }
+    }
+
+    #[test]
+    fn pump_is_detected_from_friendly_name_or_channel() {
+        assert!(is_pump(&channel("Pump", "fan7")));
+        assert!(is_pump(&channel("AIO", "pump")));
+        assert!(!is_pump(&channel("CPU Fan", "fan1")));
+    }
+
+    #[test]
+    fn pump_warns_below_sixty_fixed_or_on_a_curve() {
+        let pump = channel("Pump", "fan7");
+        assert!(pump_needs_warning(&pump, &ChannelMode::Fixed { duty: 40 }));
+        assert!(!pump_needs_warning(&pump, &ChannelMode::Fixed { duty: 60 }));
+        assert!(pump_needs_warning(
+            &pump,
+            &ChannelMode::Curve {
+                temp_source: TempSource {
+                    device_uid: "cpu".into(),
+                    temp_name: "Tctl".into(),
+                },
+                points: vec![(30.0, 40), (80.0, 100)],
+            }
+        ));
+        assert!(!pump_needs_warning(&pump, &ChannelMode::Bios));
+    }
+
+    #[test]
+    fn unmanaged_and_zero_rpm_channels_stay_visible() {
+        let idle = channel("Front Intake", "fan2");
+        assert_eq!(idle.rpm, Some(0));
+        assert_eq!(live_mode(&idle), ModeDraft::Bios);
+    }
 }

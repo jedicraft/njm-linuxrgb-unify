@@ -49,7 +49,9 @@ pub struct CoolingSnapshot {
 #[derive(Debug, Clone)]
 pub enum ChannelMode {
     Bios,
-    Fixed { duty: u8 },
+    Fixed {
+        duty: u8,
+    },
     Curve {
         temp_source: TempSource,
         points: Vec<(f64, u8)>,
@@ -223,7 +225,12 @@ impl CoolingSession {
         Ok(())
     }
 
-    pub fn save_friendly_name(&mut self, device_uid: &str, channel: &str, name: &str) -> Result<()> {
+    pub fn save_friendly_name(
+        &mut self,
+        device_uid: &str,
+        channel: &str,
+        name: &str,
+    ) -> Result<()> {
         self.config.set_friendly_name(device_uid, channel, name);
         self.config.save()
     }
@@ -254,17 +261,24 @@ impl CoolingSession {
 
     fn find_owned_profile_uid(&self, device_uid: &str, channel: &str) -> Option<String> {
         let expected = rgb_master_profile_name(device_uid, channel);
-        self.client.profiles().ok()?.into_iter().find_map(|profile| {
-            if profile.is_rgb_master() && profile.name == expected {
-                Some(profile.uid)
-            } else {
-                None
-            }
-        })
+        self.client
+            .profiles()
+            .ok()?
+            .into_iter()
+            .find_map(|profile| {
+                if profile.is_rgb_master() && profile.name == expected {
+                    Some(profile.uid)
+                } else {
+                    None
+                }
+            })
     }
 }
 
-fn latest_status<'a>(status: &'a StatusResponse, uid: &str) -> Option<&'a crate::protocol::StatusSample> {
+fn latest_status<'a>(
+    status: &'a StatusResponse,
+    uid: &str,
+) -> Option<&'a crate::protocol::StatusSample> {
     status
         .devices
         .iter()
@@ -297,6 +311,13 @@ fn collect_temps(
     }
 }
 
+struct ChannelCollect<'a> {
+    latest: Option<&'a crate::protocol::StatusSample>,
+    settings: &'a [ChannelSetting],
+    profiles: &'a [Profile],
+    config: &'a CoolingConfig,
+}
+
 fn collect_channels(
     snapshot: &mut CoolingSnapshot,
     device: &DeviceDto,
@@ -305,47 +326,76 @@ fn collect_channels(
     profiles: &[Profile],
     config: &CoolingConfig,
 ) {
+    let ctx = ChannelCollect {
+        latest,
+        settings,
+        profiles,
+        config,
+    };
     for (channel, info) in &device.info.channels {
-        let Some(speed) = &info.speed_options else {
-            continue;
-        };
-        let live = latest.and_then(|sample| {
-            sample
-                .channels
-                .iter()
-                .find(|status| status.name == *channel)
-        });
-        let setting = settings
-            .iter()
-            .find(|setting| setting.channel_name == *channel)
-            .cloned();
-        let owned_profile = setting.as_ref().and_then(|setting| {
-            setting.profile_uid.as_ref().and_then(|uid| {
-                profiles
-                    .iter()
-                    .find(|profile| profile.uid == *uid && profile.is_rgb_master())
-                    .cloned()
-            })
-        });
-        let friendly = config
-            .friendly_name(&device.uid, channel)
-            .map(str::to_string)
-            .or_else(|| info.label.clone())
-            .unwrap_or_else(|| channel.clone());
-        snapshot.channels.push(ChannelLive {
-            device_uid: device.uid.clone(),
-            device_name: device.name.clone(),
-            channel: channel.clone(),
-            label: friendly,
-            rpm: live.and_then(|status| status.rpm),
-            duty: live.and_then(|status| status.duty),
-            controllable: speed.fixed_enabled,
-            min_duty: speed.min_duty,
-            max_duty: speed.max_duty,
-            setting,
-            owned_profile,
-        });
+        push_channel(
+            snapshot,
+            device,
+            channel,
+            info.label.clone(),
+            info.speed_options.as_ref(),
+            &ctx,
+        );
     }
+    if let Some(sample) = latest {
+        for status in &sample.channels {
+            if device.info.channels.contains_key(&status.name) {
+                continue;
+            }
+            push_channel(snapshot, device, &status.name, None, None, &ctx);
+        }
+    }
+}
+
+fn push_channel(
+    snapshot: &mut CoolingSnapshot,
+    device: &DeviceDto,
+    channel: &str,
+    info_label: Option<String>,
+    speed: Option<&crate::protocol::SpeedOptions>,
+    ctx: &ChannelCollect<'_>,
+) {
+    let latest = ctx.latest;
+    let settings = ctx.settings;
+    let profiles = ctx.profiles;
+    let config = ctx.config;
+    let live =
+        latest.and_then(|sample| sample.channels.iter().find(|status| status.name == channel));
+    let setting = settings
+        .iter()
+        .find(|setting| setting.channel_name == channel)
+        .cloned();
+    let owned_profile = setting.as_ref().and_then(|setting| {
+        setting.profile_uid.as_ref().and_then(|uid| {
+            profiles
+                .iter()
+                .find(|profile| profile.uid == *uid && profile.is_rgb_master())
+                .cloned()
+        })
+    });
+    let friendly = config
+        .friendly_name(&device.uid, channel)
+        .map(str::to_string)
+        .or(info_label)
+        .unwrap_or_else(|| channel.to_string());
+    snapshot.channels.push(ChannelLive {
+        device_uid: device.uid.clone(),
+        device_name: device.name.clone(),
+        channel: channel.to_string(),
+        label: friendly,
+        rpm: live.and_then(|status| status.rpm),
+        duty: live.and_then(|status| status.duty),
+        controllable: speed.map(|options| options.fixed_enabled).unwrap_or(false),
+        min_duty: speed.map(|options| options.min_duty).unwrap_or(0),
+        max_duty: speed.map(|options| options.max_duty).unwrap_or(100),
+        setting,
+        owned_profile,
+    });
 }
 
 fn new_uid() -> String {
