@@ -1,13 +1,13 @@
 # rgb-master (`njm-linuxrgb-unify`)
 
-Unified Linux RGB lighting and Lian Li Galahad II LCD control for ASUS Aura, ENE DRAM, Razer Goliathus, Logitech G512/G513, and Lian Li Galahad II LCD hardware.
+Unified Linux RGB lighting for ASUS Aura, ENE DRAM, Razer Goliathus, Logitech G512/G513, and Lian Li Galahad II hardware.
 
-Phase 1 provides a Rust workspace, a single-owner lighting engine, OpenRGB / Lian Li / G512 backends, a system daemon, a CLI, profile importers, and systemd/udev deploy assets.
+One tray icon and one control window. The daemon, OpenRGB SDK server, and backends stay in the background.
 
 ## Architecture
 
 ```
-CLI / future KDE GUI
+rgb-master-ui (tray + window)
         │  Unix socket JSON
         ▼
    rgb-masterd  ── Engine::apply_profile ──┐
@@ -22,8 +22,9 @@ CLI / future KDE GUI
 Principles:
 
 - One owner per device. The G512 is owned by `rgb-g512`; OpenRGB skips it. The Galahad II stays owned by `lianli-daemon-system.service`.
-- One write path: `Engine::apply_profile`, used by boot, resume, USB hotplug, CLI, and the future GUI.
-- `lianli-daemon` remains the hardware keeper for cooling and LCD playback. rgb-master talks to it with `GetDaemonInfo` plus `Guarded` writes.
+- One write path: `Engine::apply_profile`, used by boot, resume, USB hotplug, CLI, and the GUI.
+- The UI talks only to `rgb-masterd`. It never opens HID, I2C, or the Lian Li socket.
+- `lianli-daemon` remains the hardware keeper for cooling and LCD playback. LCD media and brightness stay unchanged unless a profile sets those fields. Fan and pump settings are never written.
 
 ## Hardware map
 
@@ -47,63 +48,54 @@ Binaries:
 
 - `target/debug/rgb-masterd`
 - `target/debug/rgb-master`
+- `target/debug/rgb-master-ui`
+
+The GUI uses `eframe`/`egui` because it ships a native Wayland backend, a built-in color picker, and a small control-panel surface. The tray uses StatusNotifierItem through `ksni`, which Plasma 6, Wayland, X11, and GNOME AppIndicator all speak.
 
 ## Run locally
 
 ```bash
-# Terminal 1 — socket is available immediately; backends that appear later still receive the active profile
+# Terminal 1
 cargo run -p rgb-daemon -- --config deploy/config.toml --profile-dir profiles --socket /tmp/rgb-master.sock --no-openrgb-launch
 
 # Terminal 2
 cargo run -p rgb-cli -- --socket /tmp/rgb-master.sock status
-cargo run -p rgb-cli -- --socket /tmp/rgb-master.sock apply default
+cargo run -p rgb-ui -- --socket /tmp/rgb-master.sock --window
 ```
 
 CLI commands: `status`, `devices`, `apply <profile>`, `set-color <device> <#RRGGBB>`, `import-lianli`, `import-openrgb`, `reload`, `smoke`.
 
-## Unprivileged smoke test
-
-This does not install anything system-wide and does not apply the default profile. Build first (`cargo build --workspace`). On NTFS checkouts, run the binaries with `cargo run` rather than relying on `chmod`.
-
-```bash
-cargo build --workspace
-cargo run -p rgb-cli -- --socket /tmp/rgb-master-smoke.sock smoke --restore-g512 '#FFFFFF'
-```
-
-The command reports each backend (including why a backend is down), lists discovered devices, shows `#FF00AA` briefly, then restores OpenRGB and Lian Li lighting from a snapshot. The G512/G513 cannot read back its previous colors, so `--restore-g512` is applied afterwards. LCD media and brightness are left unchanged.
-
-If the OpenRGB GUI is already open without its SDK server, status explains that and rgb-masterd will not start a second OpenRGB process.
-
-## Profiles
-
-Ready-to-edit example: [`profiles/default.toml`](profiles/default.toml)
-
-Import helpers:
-
-```bash
-rgb-master import-lianli --path /var/lib/lianli/config.json --save-as from-lianli
-rgb-master import-openrgb --path ~/.config/OpenRGB/main4.orp --save-as from-openrgb
-rgb-master import-openrgb   # live OpenRGB SDK snapshot
-```
+The UI polls `state` on the control socket. Live color and mode changes apply immediately. **Save profile** writes TOML under the daemon profile directory.
 
 ## Install
 
+Run as your desktop user. Paths come from `$HOME`, `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, and `$XDG_RUNTIME_DIR`.
+
 ```bash
-sudo ./deploy/install.sh
-sudo systemctl start rgb-master.service
+./deploy/install.sh
+sudo ./deploy/install.sh --hooks
 ```
 
-The installer is non-destructive: it does not stop `lianli-daemon-system.service`, and it keeps existing files under `/etc/rgb-master`. Root is not required for lighting control when hidraw, I2C, and the lianli-daemon socket are already accessible to the logged-in user. Prefer `deploy/rgb-master.user.service` so a daemon-started OpenRGB keeps that user's `sizes.ors` and detector settings.
+That enables a systemd **user** service, starts the daemon, installs an XDG autostart entry for the tray, and adds a launcher item. The daemon launches OpenRGB headless (`--server`) with your OpenRGB config directory and never starts a second instance if OpenRGB is already running. The saved default profile is applied at start, after resume, and on hotplug.
 
-Deployed assets:
+`--hooks` installs the udev rule and the systemd-sleep resume hook so they talk to the user-session socket under `/run/user/<uid>/rgb-master.sock`.
 
-- `rgb-master.service` (`After=lianli-daemon-system.service`)
-- `rgb-master-resume.service` plus `/usr/lib/systemd/system-sleep/rgb-master`
-- `99-rgb-master-hotplug.rules`
+The installer does **not** disable existing OpenRGB autostart or `g810-led` services. After rgb-master is working, opt in with:
 
-Uninstall with `sudo ./deploy/uninstall.sh`. Profiles are preserved.
+```bash
+./deploy/install.sh --cutover
+```
 
-OpenRGB is launched headless (`--server --server-port 6742 --config <user OpenRGB dir>`) from an auto-discovered binary or AppImage only when no OpenRGB process is already running. If the GUI is open without an SDK server, the daemon reports that and does not spawn a competing instance. Discovery checks `PATH`, standard system locations, then `OpenRGB*.AppImage` under `$HOME/Applications` and `/opt`. Override with `openrgb_bin`, `openrgb_appimage`, or `RGB_MASTER_OPENRGB_BIN`. Temporary `/tmp/.mount_OpenRG*` paths are rejected.
+`--cutover` prints every autostart file and unit it will disable, then disables them.
+
+Uninstall:
+
+```bash
+./deploy/uninstall.sh
+sudo ./deploy/uninstall.sh
+```
+
+Profiles under `$XDG_CONFIG_HOME/rgb-master` are preserved.
 
 ## Tests
 
@@ -115,3 +107,4 @@ Workspace tests cover:
 - Profile TOML/JSON round-trip and Lian Li `config.json` import
 - Engine single-owner dispatch and partial-failure resilience
 - OpenRGB auto-discovery precedence, AppImage selection, and `/tmp/.mount_OpenRG*` rejection
+- UI client driving `rgb-masterd` against a mock OpenRGB dummy device

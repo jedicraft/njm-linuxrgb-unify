@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=rgb-master tray
+Comment=Start the rgb-master tray icon
+Exec=@BINDIR@/rgb-master-ui
+Icon=rgb-master
+Terminal=false
+Categories=Settings;HardwareSettings;
+X-GNOME-Autostart-enabled=true
+StartupNotify=false

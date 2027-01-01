@@ -7,6 +7,7 @@ members = [
     "crates/rgb-g512",
     "crates/rgb-daemon",
     "crates/rgb-cli",
+    "crates/rgb-ui",
 ]
 
 [workspace.package]

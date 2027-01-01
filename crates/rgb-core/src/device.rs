@@ -77,6 +77,12 @@ impl From<String> for DeviceId {
 pub struct ZoneInfo {
     pub name: String,
     pub led_count: u32,
+    /// Last desired or reported mode for this zone, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Last desired or reported color for this zone, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<crate::color::Rgb>,
 }
 
 /// Device snapshot returned by discovery / status.
@@ -90,6 +96,13 @@ pub struct DiscoveredDevice {
     pub location: Option<String>,
     pub zones: Vec<ZoneInfo>,
     pub led_count: u32,
+    /// Lighting modes this device currently reports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<crate::color::Rgb>,
 }
 
 /// USB / I2C / HID match criteria stored in a profile.

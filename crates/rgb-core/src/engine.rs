@@ -74,6 +74,14 @@ impl Engine {
                 Err(err) => warn!(backend = backend.name(), error = %err, "discover failed"),
             }
         }
+        for device in &mut devices {
+            if device.modes.is_empty() {
+                if let Some(backend) = self.backends.iter_mut().find(|b| b.kind() == device.backend)
+                {
+                    device.modes = backend.device_modes(device);
+                }
+            }
+        }
         devices
     }
 
@@ -81,14 +89,116 @@ impl Engine {
     pub fn apply_profile(&mut self, profile: &Profile) -> Result<ApplyReport> {
         profile.validate()?;
         info!(profile = %profile.name, devices = profile.device_count(), "applying profile");
-        let mut results = Vec::new();
-        for setting in profile.devices.values() {
-            results.push(self.apply_device_setting(setting));
-        }
+        let settings: Vec<DeviceSetting> = profile.devices.values().cloned().collect();
         Ok(ApplyReport {
             profile: profile.name.clone(),
-            results,
+            results: self.apply_settings(&settings),
         })
+    }
+
+    /// Apply device settings with one thread per backend so OpenRGB, G512, and
+    /// Lian Li writes overlap. Latest setting per device should already be chosen
+    /// by the caller.
+    pub fn apply_settings(&mut self, settings: &[DeviceSetting]) -> Vec<DeviceApplyResult> {
+        if settings.len() <= 1 {
+            return settings
+                .iter()
+                .map(|setting| self.apply_device_setting(setting))
+                .collect();
+        }
+        let mut grouped: Vec<(BackendKind, Vec<DeviceSetting>)> = Vec::new();
+        for setting in settings {
+            let owner = self
+                .ownership
+                .owner_of(&setting.device_id())
+                .unwrap_or(setting.backend);
+            if let Some((_, list)) = grouped.iter_mut().find(|(kind, _)| *kind == owner) {
+                list.push(setting.clone());
+            } else {
+                grouped.push((owner, vec![setting.clone()]));
+            }
+        }
+        if grouped.len() <= 1 {
+            return settings
+                .iter()
+                .map(|setting| self.apply_device_setting(setting))
+                .collect();
+        }
+
+        let mut backends = std::mem::take(&mut self.backends);
+        let ownership = self.ownership.clone();
+        let lcd_settings: Vec<(String, crate::effect::LcdSetting)> = settings
+            .iter()
+            .filter_map(|setting| {
+                setting
+                    .lcd
+                    .as_ref()
+                    .filter(|lcd| !lcd.is_unset())
+                    .map(|lcd| (setting.id.clone(), lcd.clone()))
+            })
+            .collect();
+        let mut results = Vec::new();
+        std::thread::scope(|scope| {
+            let mut joins = Vec::new();
+            for mut backend in backends.drain(..) {
+                let kind = backend.kind();
+                let owned: Vec<DeviceSetting> = grouped
+                    .iter()
+                    .find(|(group, _)| *group == kind)
+                    .map(|(_, list)| list.clone())
+                    .unwrap_or_default();
+                let ownership = ownership.clone();
+                joins.push(scope.spawn(move || {
+                    let mut applied = Vec::new();
+                    for setting in owned {
+                        let id = setting.device_id();
+                        let owner = ownership.owner_of(&id).unwrap_or(setting.backend);
+                        if owner != setting.backend {
+                            applied.push(DeviceApplyResult {
+                                device_id: setting.id.clone(),
+                                backend: setting.backend,
+                                ok: false,
+                                message: format!(
+                                    "profile backend {} does not match owner {owner}",
+                                    setting.backend
+                                ),
+                            });
+                            continue;
+                        }
+                        match backend.apply_device(&setting) {
+                            Ok(()) => applied.push(DeviceApplyResult {
+                                device_id: setting.id.clone(),
+                                backend: owner,
+                                ok: true,
+                                message: "applied".into(),
+                            }),
+                            Err(err) => applied.push(DeviceApplyResult {
+                                device_id: setting.id.clone(),
+                                backend: owner,
+                                ok: false,
+                                message: err.to_string(),
+                            }),
+                        }
+                    }
+                    (backend, applied)
+                }));
+            }
+            for join in joins {
+                let (backend, applied) = join.join().expect("backend apply thread");
+                backends.push(backend);
+                results.extend(applied);
+            }
+        });
+        self.backends = backends;
+        for (device_id, lcd) in lcd_settings {
+            if let Err(err) = self.dispatch_lcd(&device_id, &lcd) {
+                if let Some(result) = results.iter_mut().find(|r| r.device_id == device_id) {
+                    result.ok = false;
+                    result.message = format!("{}; LCD: {err}", result.message);
+                }
+            }
+        }
+        results
     }
 
     pub fn apply_device_setting(&mut self, setting: &DeviceSetting) -> DeviceApplyResult {
@@ -186,15 +296,15 @@ impl Engine {
         kind: BackendKind,
     ) -> Result<ApplyReport> {
         profile.validate()?;
-        let mut results = Vec::new();
-        for setting in profile.devices.values() {
-            if setting.backend == kind {
-                results.push(self.apply_device_setting(setting));
-            }
-        }
+        let settings: Vec<DeviceSetting> = profile
+            .devices
+            .values()
+            .filter(|setting| setting.backend == kind)
+            .cloned()
+            .collect();
         Ok(ApplyReport {
             profile: profile.name.clone(),
-            results,
+            results: self.apply_settings(&settings),
         })
     }
 

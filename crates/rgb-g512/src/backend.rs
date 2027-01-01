@@ -148,17 +148,32 @@ impl<T: HidTransport> LightingBackend for G512Backend<T> {
                 ZoneInfo {
                     name: "Keys".into(),
                     led_count: 110,
+                    mode: None,
+                    color: None,
                 },
                 ZoneInfo {
                     name: "Logo".into(),
                     led_count: 1,
+                    mode: None,
+                    color: None,
                 },
                 ZoneInfo {
                     name: "Indicators".into(),
                     led_count: 5,
+                    mode: None,
+                    color: None,
                 },
             ],
             led_count: 116,
+            modes: vec![
+                "Off".into(),
+                "Static".into(),
+                "Breathing".into(),
+                "Cycle".into(),
+                "Direct".into(),
+            ],
+            active_mode: None,
+            color: None,
         }])
     }
 
@@ -230,11 +245,11 @@ impl LightingBackend for OptionalG512Backend {
         }
         let first = match self.inner.as_mut() {
             Some(inner) => inner.apply_device(setting),
-            None => Err(CoreError::msg(
-                self.last_error
-                    .clone()
-                    .unwrap_or_else(|| "Logitech G512/G513 is not connected".into()),
-            )),
+            None => {
+                Err(CoreError::msg(self.last_error.clone().unwrap_or_else(
+                    || "Logitech G512/G513 is not connected".into(),
+                )))
+            }
         };
         if first.is_ok() {
             return first;

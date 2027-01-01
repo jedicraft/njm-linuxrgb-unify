@@ -7,9 +7,21 @@ use rgb_core::device::{BackendKind, DeviceId, DeviceMatch, DiscoveredDevice, Zon
 use rgb_core::effect::{DeviceSetting, Effect};
 use rgb_core::ownership::OwnershipTable;
 use rgb_core::{CoreError, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 use tracing::{debug, warn};
+
+static VERIFY_WRITES: AtomicBool = AtomicBool::new(true);
+
+/// Enable or skip OpenRGB read-back after writes. Live preview skips it.
+pub fn set_verify_writes(enabled: bool) {
+    VERIFY_WRITES.store(enabled, Ordering::SeqCst);
+}
+
+pub fn verify_writes_enabled() -> bool {
+    VERIFY_WRITES.load(Ordering::SeqCst)
+}
 
 /// OpenRGB SDK backend. Devices owned by G512 or Lian Li are excluded.
 pub struct OpenRgbBackend {
@@ -123,6 +135,9 @@ impl LightingBackend for OpenRgbBackend {
     }
 
     fn availability(&mut self) -> BackendAvailability {
+        if self.client.is_some() {
+            return BackendAvailability::up();
+        }
         match OpenRgbClient::connect(format!("{}:{}", self.host, self.port)) {
             Ok(client) => {
                 self.client = Some(client);
@@ -149,12 +164,18 @@ fn apply_to_controller(
     let applied = match effect {
         Effect::Off => apply_named_mode(backend, controller, &["Off"], Rgb::BLACK, None)?,
         Effect::Static { color } => {
-            apply_named_mode(backend, controller, &["Static", "Direct"], color, None)?
+            if has_addressable_zones(controller) {
+                // Aura USB Static/SetMode blanks addressable headers. Direct +
+                // a full per-LED buffer covering every zone LED is what lights
+                // the ARGB channels on OpenRGB 1.0rc2.
+                apply_addressable_fill(backend, controller, color, setting)?
+            } else {
+                apply_named_mode(backend, controller, &["Static", "Direct"], color, None)?
+            }
         }
         Effect::Direct { fill, colors } => {
             let fill = fill.unwrap_or(Rgb::DEFAULT_PURPLE);
-            let mut led_colors =
-                vec![fill; controller.leds.len().max(controller.colors.len()).max(1)];
+            let mut led_colors = vec![fill; led_color_count(controller)];
             for (key, color) in colors {
                 if let Ok(idx) = key.parse::<usize>() {
                     if idx < led_colors.len() {
@@ -204,7 +225,65 @@ fn apply_to_controller(
             }
         }
     }
-    verify_write(backend, controller, &applied)
+    if verify_writes_enabled() {
+        // OpenRGB read-back is stale on several devices (Goliathus still
+        // reports the previous color after a successful write). Never fail
+        // or revert a write because the SDK snapshot disagrees.
+        if let Err(err) = verify_write(backend, controller, &applied) {
+            warn!(
+                device = %controller.name,
+                error = %err,
+                "OpenRGB read-back did not match the write; keeping the applied color"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn has_addressable_zones(controller: &OpenRgbController) -> bool {
+    controller.zones.iter().any(|zone| {
+        zone.name.to_ascii_lowercase().contains("addressable")
+            || (zone.leds_min == 0 && zone.leds_max > zone.leds_min)
+    })
+}
+
+fn led_color_count(controller: &OpenRgbController) -> usize {
+    let zone_sum: usize = controller
+        .zones
+        .iter()
+        .map(|zone| zone.leds_count as usize)
+        .sum();
+    controller
+        .leds
+        .len()
+        .max(controller.colors.len())
+        .max(zone_sum)
+        .max(1)
+}
+
+fn apply_addressable_fill(
+    backend: &mut OpenRgbBackend,
+    controller: &OpenRgbController,
+    fill: Rgb,
+    setting: &DeviceSetting,
+) -> Result<AppliedWrite> {
+    let count = led_color_count(controller);
+    let mut colors = vec![fill; count];
+    let mut offset = 0usize;
+    for (idx, zone) in controller.zones.iter().enumerate() {
+        let zone_len = zone.leds_count as usize;
+        if let Some(wanted) = setting.zones.iter().find(|entry| {
+            entry.index == Some(idx as u8) || entry.name.eq_ignore_ascii_case(&zone.name)
+        }) {
+            if let Some(color) = wanted.effect.primary_color() {
+                for slot in colors.iter_mut().skip(offset).take(zone_len) {
+                    *slot = color;
+                }
+            }
+        }
+        offset = offset.saturating_add(zone_len);
+    }
+    apply_direct(backend, controller, fill, &colors)
 }
 
 struct AppliedWrite {
@@ -223,7 +302,7 @@ fn apply_named_mode(
 ) -> Result<AppliedWrite> {
     let (idx, mode) = pick_mode(controller, names)?;
     if mode.uses_per_led_colors() && !mode.uses_mode_specific_colors() {
-        let count = controller.leds.len().max(controller.colors.len()).max(1);
+        let count = led_color_count(controller);
         let colors = led_colors
             .map(|c| c.to_vec())
             .unwrap_or_else(|| vec![color; count]);
@@ -452,9 +531,22 @@ fn to_discovered(controller: &OpenRgbController) -> DiscoveredDevice {
             .map(|z| ZoneInfo {
                 name: z.name.clone(),
                 led_count: z.leds_count,
+                mode: None,
+                color: None,
             })
             .collect(),
         led_count: controller.leds.len() as u32,
+        modes: controller.modes.iter().map(|m| m.name.clone()).collect(),
+        active_mode: controller
+            .modes
+            .get(controller.active_mode.max(0) as usize)
+            .map(|m| m.name.clone()),
+        color: controller.colors.first().copied().or_else(|| {
+            controller
+                .modes
+                .get(controller.active_mode.max(0) as usize)
+                .and_then(|m| m.colors.first().copied())
+        }),
     }
 }
 

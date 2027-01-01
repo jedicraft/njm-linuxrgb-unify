@@ -1,10 +1,10 @@
 [Unit]
-Description=rgb-master unified RGB and Galahad II LCD daemon (user session)
+Description=rgb-master unified RGB daemon (user session)
 After=default.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/rgb-masterd --config %h/.config/rgb-master/config.toml --profile-dir %h/.config/rgb-master/profiles --socket %t/rgb-master.sock
+ExecStart=@BINDIR@/rgb-masterd --config @CONFIG@ --profile-dir @PROFILE_DIR@ --socket @SOCKET@
 Restart=on-failure
 RestartSec=2
 

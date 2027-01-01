@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use rgb_core::ipc::{DaemonRequest, DaemonResponse, DEFAULT_SOCKET_PATH};
+use rgb_core::ipc::{resolve_socket_path, DaemonRequest, DaemonResponse};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -25,8 +25,8 @@ impl Drop for SmokeChild {
 #[derive(Parser, Debug)]
 #[command(name = "rgb-master", about = "CLI client for rgb-masterd")]
 struct Args {
-    #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
-    socket: PathBuf,
+    #[arg(long)]
+    socket: Option<PathBuf>,
     #[command(subcommand)]
     command: CommandKind,
 }
@@ -83,6 +83,7 @@ enum CommandKind {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    let socket = args.socket.clone().unwrap_or_else(resolve_socket_path);
     if let CommandKind::Smoke {
         color,
         restore_g512,
@@ -92,7 +93,7 @@ async fn main() -> anyhow::Result<()> {
     } = args.command
     {
         return run_smoke(
-            args.socket,
+            socket,
             color,
             restore_g512,
             hold_ms,
@@ -113,6 +114,7 @@ async fn main() -> anyhow::Result<()> {
             device,
             color,
             zone,
+            preview: false,
         },
         CommandKind::ImportLianli { path, save_as } => {
             DaemonRequest::ImportLianLi { path, save_as }
@@ -124,7 +126,7 @@ async fn main() -> anyhow::Result<()> {
         CommandKind::Hotplug => DaemonRequest::Hotplug,
         CommandKind::Smoke { .. } => unreachable!(),
     };
-    let response = send(&args.socket, &request).await?;
+    let response = send(&socket, &request).await?;
     match response {
         DaemonResponse::Ok { data } => {
             println!("{}", serde_json::to_string_pretty(&data)?);
@@ -198,6 +200,7 @@ async fn run_smoke(
                 device: id.to_string(),
                 color: color.clone(),
                 zone: None,
+                preview: false,
             },
         )
         .await?
@@ -256,6 +259,7 @@ async fn run_smoke(
                     device: id.to_string(),
                     color: restore_g512.clone(),
                     zone: None,
+                    preview: false,
                 },
             )
             .await?;

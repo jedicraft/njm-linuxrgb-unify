@@ -18,6 +18,17 @@ fn daemon_request_json_round_trip() {
 
     let snapshot: DaemonRequest = serde_json::from_str(r#"{"method":"snapshot"}"#).unwrap();
     assert!(matches!(snapshot, DaemonRequest::Snapshot));
+
+    let state: DaemonRequest = serde_json::from_str(r#"{"method":"state"}"#).unwrap();
+    assert!(matches!(state, DaemonRequest::State));
+
+    let modes: DaemonRequest =
+        serde_json::from_str(r#"{"method":"list-modes","params":{"device":"g512"}}"#).unwrap();
+    assert!(matches!(modes, DaemonRequest::ListModes { .. }));
+
+    let save: DaemonRequest =
+        serde_json::from_str(r#"{"method":"save-profile","params":{"name":"night"}}"#).unwrap();
+    assert!(matches!(save, DaemonRequest::SaveProfile { .. }));
 }
 
 #[test]

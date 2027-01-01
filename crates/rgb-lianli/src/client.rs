@@ -111,6 +111,10 @@ impl LianLiClient {
         })
     }
 
+    pub fn set_rgb_config(&mut self, config: serde_json::Value) -> Result<()> {
+        self.guarded(IpcRequest::SetRgbConfig { config })
+    }
+
     fn guarded(&mut self, request: IpcRequest) -> Result<()> {
         let info = match &self.info {
             Some(info) => info.clone(),

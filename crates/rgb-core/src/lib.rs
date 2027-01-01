@@ -19,7 +19,10 @@ pub use device::{BackendKind, DeviceId, DeviceMatch, DiscoveredDevice, ZoneInfo}
 pub use effect::{DeviceSetting, Effect, LcdSetting, ZoneSetting};
 pub use engine::{ApplyReport, DeviceApplyResult, Engine};
 pub use error::{CoreError, Result};
-pub use ipc::{BackendStatus, DaemonRequest, DaemonResponse, DaemonStatus, DEFAULT_SOCKET_PATH};
+pub use ipc::{
+    resolve_socket_path, scale_color, BackendStatus, DaemonRequest, DaemonResponse, DaemonStatus,
+    ModesPayload, ProfilesPayload, UiState, DEFAULT_SOCKET_PATH,
+};
 pub use ownership::OwnershipTable;
 pub use profile::Profile;
 pub use store::{load_profile_file, save_profile_file, ProfileStore};

@@ -1,0 +1,31 @@
+[package]
+name = "rgb-ui"
+description = "Tray and control window for rgb-masterd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "rgb_ui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rgb-master-ui"
+path = "src/main.rs"
+
+[dependencies]
+rgb-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+eframe = "0.31.1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+ksni = "0.3.9"
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+rgb-openrgb = { workspace = true }
+rgb-daemon = { path = "../rgb-daemon" }
