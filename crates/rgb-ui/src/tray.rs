@@ -8,18 +8,43 @@ use std::sync::{Arc, Mutex};
 
 pub struct TrayFlags {
     pub open_window: AtomicBool,
+    activation_token: Mutex<Option<String>>,
+    pub open_cooling: AtomicBool,
 }
 
 impl TrayFlags {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             open_window: AtomicBool::new(false),
+            activation_token: Mutex::new(None),
+            open_cooling: AtomicBool::new(false),
         })
     }
 
     pub fn request_open(&self) {
+        self.request_open_with_token(tray_activation_token(), false);
+    }
+
+    pub fn request_open_cooling(&self) {
+        self.request_open_with_token(tray_activation_token(), true);
+    }
+
+    pub fn request_open_with_token(&self, token: Option<String>, cooling: bool) {
+        *self.activation_token.lock().unwrap() = token;
+        self.open_cooling.store(cooling, Ordering::SeqCst);
         self.open_window.store(true, Ordering::SeqCst);
     }
+
+    pub fn take_token(&self) -> Option<String> {
+        self.activation_token.lock().unwrap().take()
+    }
+}
+
+fn tray_activation_token() -> Option<String> {
+    ksni::current_xdg_activation_token().or_else(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        ksni::current_xdg_activation_token()
+    })
 }
 
 pub struct MasterTray {
@@ -153,6 +178,16 @@ impl ksni::Tray for MasterTray {
                 label: "Open window".into(),
                 activate: Box::new(|this: &mut Self| {
                     this.flags.request_open();
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
+            StandardItem {
+                label: "Open Cooling".into(),
+                activate: Box::new(|this: &mut Self| {
+                    this.flags.request_open_cooling();
                 }),
                 ..Default::default()
             }

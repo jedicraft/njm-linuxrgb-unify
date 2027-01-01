@@ -8,3 +8,6 @@ lianli_config = "/var/lib/lianli/config.json"
 lianli_openrgb_fallback = false
 lianli_openrgb_port = 6743
 startup_retry_secs = 60
+
+# Cooling is configured in cooling.toml next to this file.
+# CoolerControl host/port default to 127.0.0.1:11987.

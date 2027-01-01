@@ -24,7 +24,8 @@ Principles:
 - One owner per device. The G512 is owned by `rgb-g512`; OpenRGB skips it. The Galahad II stays owned by `lianli-daemon-system.service`.
 - One write path: `Engine::apply_profile`, used by boot, resume, USB hotplug, CLI, and the GUI.
 - The UI talks only to `rgb-masterd`. It never opens HID, I2C, or the Lian Li socket.
-- `lianli-daemon` remains the hardware keeper for cooling and LCD playback. LCD media and brightness stay unchanged unless a profile sets those fields. Fan and pump settings are never written.
+- `lianli-daemon` remains the hardware keeper for LCD playback. LCD media and brightness stay unchanged unless a profile sets those fields. Fan and pump settings are never written.
+- CoolerControl (`coolercontrold`) remains the only process that drives fan and pump hardware. rgb-master talks to its loopback REST API and never writes hwmon PWM.
 
 ## Hardware map
 
@@ -67,7 +68,9 @@ CLI commands: `status`, `devices`, `apply <profile>`, `set-color <device> <#RRGG
 
 The UI polls `state` on the control socket. Live color and mode changes apply immediately and, after a short settle, persist to the active profile. **Save profile** writes a new named TOML under the daemon profile directory.
 
-The tray runs as `rgb-master-tray.service` and stays up while `rgb-master.service` is running. **Open window** starts a separate `rgb-master-ui --window` child. Closing that window exits only the child; the tray stays. **Stop lighting service** runs `systemctl --user stop rgb-master.service`, which also removes the tray. If the daemon socket is unreachable, the tray menu shows **Lighting service unreachable**. A second `rgb-master-ui` launch opens the control window instead of starting another tray.
+The control window has a **Cooling** tab. The UI talks to CoolerControl on `127.0.0.1:11987` (host and port overridable in `$XDG_CONFIG_HOME/rgb-master/cooling.toml`). First-run setup asks once for the CoolerControl password used in the CoolerControl web UI, mints a write-capable access token labelled `rgb-master`, and stores that token in the Secret Service keyring when `secret-tool` is available. The fallback is `$XDG_CONFIG_HOME/rgb-master/coolercontrol.token` with mode `0600`. `RGB_MASTER_COOLERCONTROL_TOKEN` overrides both. The password is never stored. If CoolerControl is missing or stopped, Cooling shows a non-fatal message and lighting keeps working. Channel friendly names are stored in `cooling.toml`, keyed by CoolerControl device UID and channel.
+
+The tray runs as `rgb-master-tray.service` and stays up while `rgb-master.service` is running. **Open window** starts a `rgb-master-ui --window` child in the tray service cgroup. If a window is already open, the tray asks it to raise and focus, including a KDE Wayland activation token when the tray click provides one. A leftover lock holder that does not answer, or whose executable was replaced after install, is terminated and a fresh window is opened. Closing that window exits only the child; the tray stays. Stopping or restarting the tray also stops the window. **Stop lighting service** runs `systemctl --user stop rgb-master.service`, which also removes the tray. If the daemon socket is unreachable, the tray menu shows **Lighting service unreachable**. A second `rgb-master-ui` launch, including the desktop `--window` entry, asks the running tray to open or raise the control window.
 
 ## Keyboard (G512/G513)
 
@@ -137,7 +140,7 @@ The installer does **not** disable existing OpenRGB autostart or `g810-led` serv
 sudo ./deploy/install.sh --cutover
 ```
 
-`--cutover` prints every autostart file, systemd unit, and udev hook it will disable, including `g810-led.service` and `g810-led-reboot.service`, then disables them. System units and udev rules need root.
+`--cutover` prints every autostart file, systemd unit, and udev hook it will disable, including `g810-led.service` and `g810-led-reboot.service`, then disables them. System units and udev rules need root. As root, cutover also masks any package udev rule under `/lib/udev/rules.d` or `/usr/lib/udev/rules.d` that invokes `g810-led`, by creating a same-named symlink to `/dev/null` in `/etc/udev/rules.d` when that name is free, then reloads udev. `sudo ./deploy/uninstall.sh` removes only the mask links it created.
 
 If another process still writes the keyboard LED interface, `rgb-masterd` logs a best-effort warning.
 

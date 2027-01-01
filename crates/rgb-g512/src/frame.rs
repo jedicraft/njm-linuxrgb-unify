@@ -7,6 +7,7 @@ use crate::protocol::{
 use crate::transport::HidTransport;
 use rgb_core::color::Rgb;
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default)]
 pub struct FrameStats {
@@ -108,6 +109,47 @@ impl<T: HidTransport> FrameWriter<T> {
         self.stats.last_changed_keys = changed.len();
         self.stats.last_reports = reports;
         Ok(reports)
+    }
+}
+
+/// Hard cap for reactive HID writes. 16/s is one write every 62.5 ms: enough
+/// for a visible fade, and low enough that the shared G512 USB interface still
+/// has room for key reports. Fade frames are coalesced to the latest colors.
+pub const MAX_REACTIVE_WRITES_PER_SEC: u32 = 16;
+
+#[derive(Debug, Clone)]
+pub struct WritePacer {
+    min_interval: Duration,
+    last_write: Option<Instant>,
+    pending: bool,
+}
+
+impl WritePacer {
+    pub fn new(max_per_sec: u32) -> Self {
+        let max_per_sec = max_per_sec.max(1);
+        Self {
+            min_interval: Duration::from_millis(u64::from(1000 / max_per_sec)),
+            last_write: None,
+            pending: false,
+        }
+    }
+
+    pub fn note_change(&mut self) {
+        self.pending = true;
+    }
+
+    pub fn take_ready(&mut self, now: Instant) -> bool {
+        if !self.pending {
+            return false;
+        }
+        if let Some(last) = self.last_write {
+            if now.saturating_duration_since(last) < self.min_interval {
+                return false;
+            }
+        }
+        self.pending = false;
+        self.last_write = Some(now);
+        true
     }
 }
 

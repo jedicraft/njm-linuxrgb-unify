@@ -15,6 +15,11 @@ pub fn should_spawn_window_child(window_already_running: bool) -> bool {
     !window_already_running
 }
 
+/// A held lock is not enough to skip Open. The holder must be this binary and answer.
+pub fn should_replace_existing_window(same_binary: bool, responded: bool) -> bool {
+    !same_binary || !responded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -29,5 +34,12 @@ mod tests {
     fn open_does_not_spawn_a_second_window() {
         assert!(should_spawn_window_child(false));
         assert!(!should_spawn_window_child(true));
+    }
+
+    #[test]
+    fn stale_or_replaced_window_is_not_treated_as_open() {
+        assert!(should_replace_existing_window(true, false));
+        assert!(should_replace_existing_window(false, true));
+        assert!(!should_replace_existing_window(true, true));
     }
 }

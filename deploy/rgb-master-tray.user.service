@@ -10,6 +10,8 @@ Type=simple
 ExecStart=@BINDIR@/rgb-master-ui
 Restart=on-failure
 RestartSec=2
+KillMode=control-group
+TimeoutStopSec=5
 
 [Install]
 WantedBy=graphical-session.target
