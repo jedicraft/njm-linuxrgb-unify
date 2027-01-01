@@ -3,8 +3,8 @@ use rgb_daemon::config::DaemonConfig;
 use rgb_daemon::ipc_server;
 use rgb_daemon::openrgb_discover::{resolve_openrgb, ResolveContext};
 use rgb_daemon::openrgb_launch::{
-    gui_without_sdk_reason, launch_openrgb, openrgb_listening, running_openrgb_servers,
-    stop_managed_openrgb, wait_for_openrgb_backoff, ManagedOpenRgb,
+    foreign_openrgb_servers, gui_without_sdk_reason_excluding, launch_openrgb, openrgb_listening,
+    should_restart_managed_launch, stop_managed_openrgb, wait_for_openrgb_backoff, ManagedOpenRgb,
 };
 use rgb_daemon::runtime::{load_startup_profile, preview_loop, watch_backends, DaemonRuntime};
 use std::path::PathBuf;
@@ -160,26 +160,6 @@ async fn supervise_openrgb(
                 .unwrap_or(false)
         };
         if listening {
-            let mut guard = slot.lock().await;
-            if let Some(managed) = guard.as_mut() {
-                if managed.child_exited() {
-                    warn!("managed OpenRGB exited after the SDK was ready; relaunching");
-                    stop_managed_openrgb(managed);
-                    *guard = None;
-                }
-            }
-            drop(guard);
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            continue;
-        }
-
-        if let Some(reason) = gui_without_sdk_reason(&host, port) {
-            warn!("{reason}");
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            continue;
-        }
-        if !running_openrgb_servers().is_empty() {
-            info!("OpenRGB server already present; not launching a second server");
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
@@ -187,17 +167,35 @@ async fn supervise_openrgb(
         {
             let mut guard = slot.lock().await;
             if let Some(managed) = guard.as_mut() {
-                if managed.child_exited() {
-                    warn!("managed OpenRGB exited before the SDK port was ready; relaunching");
-                    stop_managed_openrgb(managed);
-                    *guard = None;
-                } else {
+                let alive = managed.launch_set_alive();
+                let restart =
+                    should_restart_managed_launch(alive, managed.ready_grace_elapsed(), false);
+                if alive || !restart {
                     drop(guard);
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                     continue;
                 }
+                warn!("managed OpenRGB launch set exited after the ready grace; relaunching");
+                stop_managed_openrgb(managed);
+                *guard = None;
             }
         }
+
+        let managed_snapshot = slot.lock().await;
+        let managed_ref = managed_snapshot.as_ref();
+        if let Some(reason) = gui_without_sdk_reason_excluding(&host, port, managed_ref) {
+            drop(managed_snapshot);
+            warn!("{reason}");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        if !foreign_openrgb_servers(managed_ref).is_empty() {
+            drop(managed_snapshot);
+            info!("OpenRGB server already present; not launching a second server");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        drop(managed_snapshot);
 
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
             return;

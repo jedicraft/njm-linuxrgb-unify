@@ -4,8 +4,12 @@ use std::net::TcpStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
+
+/// OpenRGB 1.0rc2 can take 12–25 s to finish HID/I2C detection and bind the SDK.
+/// Never restart a launch before this grace period.
+pub const OPENRGB_READY_GRACE: Duration = Duration::from_secs(90);
 
 pub fn openrgb_listening(host: &str, port: u16) -> bool {
     TcpStream::connect_timeout(
@@ -69,10 +73,18 @@ fn read_cmdline(pid: u32) -> Option<String> {
 }
 
 pub fn gui_without_sdk_reason(host: &str, port: u16) -> Option<String> {
+    gui_without_sdk_reason_excluding(host, port, None)
+}
+
+pub fn gui_without_sdk_reason_excluding(
+    host: &str,
+    port: u16,
+    managed: Option<&ManagedOpenRgb>,
+) -> Option<String> {
     if openrgb_listening(host, port) {
         return None;
     }
-    let processes = running_openrgb_servers();
+    let processes = foreign_openrgb_servers(managed);
     if processes.is_empty() {
         return None;
     }
@@ -134,6 +146,8 @@ pub struct ManagedOpenRgb {
     pub child: Child,
     pub pgid: u32,
     pub binary: PathBuf,
+    pub launched_at: Instant,
+    known_pids: Vec<u32>,
 }
 
 /// Launch OpenRGB from a resolved binary or AppImage, never a `/tmp/.mount_OpenRG*` leftover.
@@ -155,7 +169,7 @@ pub fn launch_openrgb(binary: &Path, port: u16) -> anyhow::Result<ManagedOpenRgb
     if let Some(reason) = gui_without_sdk_reason("127.0.0.1", port) {
         anyhow::bail!("{reason}");
     }
-    if !running_openrgb_servers().is_empty() {
+    if !foreign_openrgb_servers(None).is_empty() {
         anyhow::bail!(
             "refusing to launch a second OpenRGB instance while another OpenRGB server is already running"
         );
@@ -182,17 +196,61 @@ pub fn launch_openrgb(binary: &Path, port: u16) -> anyhow::Result<ManagedOpenRgb
     command.process_group(0);
     let child = command.spawn()?;
     let pgid = child.id();
-    Ok(ManagedOpenRgb {
+    let mut managed = ManagedOpenRgb {
         child,
         pgid,
         binary: path,
-    })
+        launched_at: Instant::now(),
+        known_pids: Vec::new(),
+    };
+    managed.refresh_known_pids();
+    Ok(managed)
 }
 
 impl ManagedOpenRgb {
-    pub fn child_exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+    /// Reap the direct child if it already exited. AppImage runtimes often fork
+    /// and exit while `AppRun.wrapped` and the mount holder stay alive.
+    pub fn reap_direct_child(&mut self) {
+        let _ = self.child.try_wait();
     }
+
+    pub fn refresh_known_pids(&mut self) {
+        for pid in managed_openrgb_pids(self) {
+            if !self.known_pids.contains(&pid) {
+                self.known_pids.push(pid);
+            }
+        }
+        self.known_pids.retain(|pid| pid_alive(*pid));
+    }
+
+    /// True while any process from this launch is still alive.
+    pub fn launch_set_alive(&mut self) -> bool {
+        self.reap_direct_child();
+        self.refresh_known_pids();
+        if self.known_pids.iter().any(|pid| pid_alive(*pid)) {
+            return true;
+        }
+        managed_openrgb_pids(self).into_iter().any(pid_alive)
+    }
+
+    pub fn ready_grace_elapsed(&self) -> bool {
+        self.launched_at.elapsed() >= OPENRGB_READY_GRACE
+    }
+}
+
+/// Restart only when every process from our launch is gone and the SDK has had
+/// at least [`OPENRGB_READY_GRACE`] to bind. A live launch is never killed just
+/// because the port is not ready yet.
+pub fn should_restart_managed_launch(alive: bool, grace_elapsed: bool, listening: bool) -> bool {
+    !listening && !alive && grace_elapsed
+}
+
+pub fn foreign_openrgb_servers(managed: Option<&ManagedOpenRgb>) -> Vec<OpenRgbProcess> {
+    let ours = managed.map(managed_openrgb_pids).unwrap_or_default();
+    running_openrgb_servers()
+        .into_iter()
+        .filter(|process| !ours.contains(&process.pid))
+        .collect()
 }
 
 /// True for OpenRGB binaries, AppImages, and the AppImage runtime children
@@ -201,10 +259,19 @@ pub fn cmdline_looks_like_openrgb(cmdline: &str) -> bool {
     cmdline_is_openrgb_runtime(cmdline) || cmdline_is_openrgb_server(cmdline)
 }
 
+fn cmdline_argv0_base(cmdline: &str) -> String {
+    let argv0 = cmdline.split_whitespace().next().unwrap_or("");
+    Path::new(argv0)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(argv0)
+        .to_ascii_lowercase()
+}
+
 /// Type-2 AppImage runtime. It holds the FUSE mount; `AppRun.wrapped` depends on it.
 pub fn cmdline_is_openrgb_runtime(cmdline: &str) -> bool {
-    let lower = cmdline.to_ascii_lowercase();
-    lower.contains("openrgb") && lower.contains(".appimage")
+    let base = cmdline_argv0_base(cmdline);
+    base.contains("openrgb") && base.ends_with(".appimage")
 }
 
 /// The process that actually serves the SDK: `openrgb` or `AppRun.wrapped`.
@@ -212,18 +279,12 @@ pub fn cmdline_is_openrgb_server(cmdline: &str) -> bool {
     if cmdline_is_openrgb_runtime(cmdline) {
         return false;
     }
-    let lower = cmdline.to_ascii_lowercase();
-    if lower.contains("openrgb") {
+    let base = cmdline_argv0_base(cmdline);
+    if base == "openrgb" || base.starts_with("openrgb.") {
         return true;
     }
-    let argv0 = cmdline.split_whitespace().next().unwrap_or("");
-    let base = Path::new(argv0)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(argv0)
-        .to_ascii_lowercase();
-    (base == "apprun" || base == "apprun.wrapped" || base == "appimage")
-        && (lower.contains("openrg") || lower.contains(".mount_openrg"))
+    let lower = cmdline.to_ascii_lowercase();
+    (base == "apprun" || base == "apprun.wrapped") && lower.contains(".mount_openrg")
 }
 
 pub fn process_group_id(pid: u32) -> Option<u32> {
