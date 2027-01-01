@@ -232,6 +232,12 @@ install_icons() {
 
 warn_if_shadowed() {
   BINDIR="$1"
+  case ":$PATH:" in
+    *":$BINDIR:"*) ;;
+    *)
+      echo "warning: $BINDIR is not on PATH; add it so shells run the user install instead of an older copy" >&2
+      ;;
+  esac
   for name in rgb-masterd rgb-master rgb-master-ui; do
     found="$(command -v "$name" 2>/dev/null || true)"
     if [ -n "$found" ] && [ "$found" != "$BINDIR/$name" ]; then

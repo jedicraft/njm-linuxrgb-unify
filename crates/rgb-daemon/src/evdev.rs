@@ -23,7 +23,13 @@ pub struct KeyboardEventNode {
 /// Locate the G512/G513 keyboard event node by USB VID/PID. Event numbers are
 /// never hardcoded; discovery walks sysfs so replug and renumbering work.
 pub fn find_keyboard_event() -> io::Result<Option<KeyboardEventNode>> {
-    find_keyboard_event_in(Path::new("/sys/class/input"), Path::new("/dev"))
+    let class = std::env::var_os("RGB_MASTER_INPUT_CLASS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/sys/class/input"));
+    let dev_root = std::env::var_os("RGB_MASTER_DEV_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/dev"));
+    find_keyboard_event_in(&class, &dev_root)
 }
 
 pub fn find_keyboard_event_in(

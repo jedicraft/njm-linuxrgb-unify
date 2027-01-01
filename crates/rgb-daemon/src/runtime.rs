@@ -117,13 +117,28 @@ impl DaemonRuntime {
     }
 
     fn sync_keyboard_hub(&self) {
-        let effect = self.live.as_ref().and_then(|profile| {
-            profile
-                .devices
-                .values()
-                .find(|setting| setting.backend == BackendKind::G512)
-                .map(|setting| setting.fallback_effect())
-        });
+        let g512: Vec<&DeviceSetting> = self
+            .live
+            .as_ref()
+            .map(|profile| {
+                profile
+                    .devices
+                    .values()
+                    .filter(|setting| setting.backend == BackendKind::G512)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if g512.len() > 1 {
+            warn!(
+                entries = g512.len(),
+                "live profile has more than one G512 entry; using the reactive effect if any"
+            );
+        }
+        let effect = g512
+            .iter()
+            .map(|setting| setting.fallback_effect())
+            .find(|effect| effect.is_reactive())
+            .or_else(|| g512.first().map(|setting| setting.fallback_effect()));
         let reactive = effect.filter(|effect| effect.is_reactive());
         let previous = self.keyboard.snapshot().effect;
         if previous != reactive {
@@ -133,6 +148,22 @@ impl DaemonRuntime {
             }
         }
         self.keyboard.set_desired(reactive, self.brightness);
+    }
+
+    fn ensure_reactive_loop(&self, setting: &DeviceSetting) -> Option<String> {
+        if setting.backend != BackendKind::G512 || !setting.fallback_effect().is_reactive() {
+            return None;
+        }
+        match self
+            .keyboard
+            .wait_until_running(std::time::Duration::from_millis(1500))
+        {
+            Ok(()) => None,
+            Err(err) => {
+                warn!(error = %err, device = %setting.id, "reactive keyboard loop did not start");
+                Some(err)
+            }
+        }
     }
 
     pub fn apply_named_profile(&mut self, name: &str) -> rgb_core::Result<rgb_core::ApplyReport> {
@@ -707,9 +738,15 @@ impl DaemonRuntime {
         let Some(live) = &self.live else {
             return (None, rgb_core::KeyboardLayout::default());
         };
-        live.devices
+        let g512: Vec<&DeviceSetting> = live
+            .devices
             .values()
-            .find(|setting| setting.backend == BackendKind::G512)
+            .filter(|setting| setting.backend == BackendKind::G512)
+            .collect();
+        g512
+            .iter()
+            .find(|setting| setting.fallback_effect().is_reactive())
+            .or(g512.first())
             .map(|setting| (Some(setting.fallback_effect()), setting.keyboard.clone()))
             .unwrap_or((None, rgb_core::KeyboardLayout::default()))
     }
@@ -906,6 +943,14 @@ impl DaemonRuntime {
             self.pending.insert(setting.id.clone(), setting.clone());
             self.pending_generation.insert(setting.id.clone(), gen);
             self.last_preview = Some(Instant::now());
+            if let Some(err) = self.ensure_reactive_loop(&setting) {
+                return Ok(rgb_core::DeviceApplyResult {
+                    device_id: setting.id,
+                    backend: setting.backend,
+                    ok: false,
+                    message: err,
+                });
+            }
             return Ok(rgb_core::DeviceApplyResult {
                 device_id: setting.id,
                 backend: setting.backend,
@@ -913,7 +958,12 @@ impl DaemonRuntime {
                 message: "queued".into(),
             });
         }
-        Ok(self.engine.apply_device_setting(&setting))
+        let mut result = self.engine.apply_device_setting(&setting);
+        if let Some(err) = self.ensure_reactive_loop(&setting) {
+            result.ok = false;
+            result.message = err;
+        }
+        Ok(result)
     }
 
     fn all_off(&mut self) -> rgb_core::Result<rgb_core::ApplyReport> {
@@ -1151,12 +1201,31 @@ impl DaemonRuntime {
     }
 }
 
+fn usb_ids_compatible(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    long.starts_with(short) && long.as_bytes().get(short.len()) == Some(&b':')
+}
+
 fn same_live_device(key: &str, existing: &DeviceSetting, setting: &DeviceSetting) -> bool {
     if key == setting.id || existing.id == setting.id {
         return true;
     }
     if existing.backend != setting.backend {
         return false;
+    }
+    // The keyboard profile is keyed `g512` with id `usb:046d:c33c`, while
+    // discovery reports `usb:046d:c33c:<serial>`. Those are the same device.
+    if existing.backend == BackendKind::G512 {
+        return true;
+    }
+    if usb_ids_compatible(key, &setting.id)
+        || usb_ids_compatible(&existing.id, &setting.id)
+        || usb_ids_compatible(key, &existing.id)
+    {
+        return true;
     }
     if existing
         .match_by

@@ -59,6 +59,22 @@ impl KeyboardHub {
         self.inner.lock().unwrap().snapshot.clone()
     }
 
+    pub fn wait_until_running(&self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let snapshot = self.snapshot();
+            if snapshot.status.running {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(snapshot.status.last_error.unwrap_or_else(|| {
+                    "reactive keyboard loop did not start".into()
+                }));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     pub fn spawn(&self) {
         let hub = self.inner.clone();
         thread::Builder::new()

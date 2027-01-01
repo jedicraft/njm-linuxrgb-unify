@@ -133,7 +133,13 @@ pub struct KeyboardDevice {
 /// Locate G512/G513 hidraw nodes. Prefers the vendor interface that carries
 /// LED reports 0x11 and 0x12.
 pub fn find_keyboards() -> Result<Vec<KeyboardDevice>> {
-    find_keyboards_in(Path::new("/sys/class/hidraw"), Path::new("/dev"))
+    let class = std::env::var_os("RGB_MASTER_HIDRAW_CLASS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/sys/class/hidraw"));
+    let dev_root = std::env::var_os("RGB_MASTER_DEV_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/dev"));
+    find_keyboards_in(&class, &dev_root)
 }
 
 pub fn find_keyboards_in(class: &Path, dev_root: &Path) -> Result<Vec<KeyboardDevice>> {

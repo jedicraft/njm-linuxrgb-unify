@@ -223,11 +223,26 @@ async fn run_keyboard_test(socket: PathBuf, seconds: u64) -> anyhow::Result<()> 
 
     println!("keyboard-test summary:");
     println!("{}", serde_json::to_string_pretty(&last)?);
+    let mut failed = false;
     if last.get("running").and_then(|v| v.as_bool()) != Some(true) {
         println!("reactive loop did not stay running");
+        failed = true;
+    }
+    if last.get("hidraw").and_then(|v| v.as_str()).is_none() {
+        println!("hidraw node was not opened");
+        failed = true;
     }
     if last.get("evdev").and_then(|v| v.as_str()).is_none() {
         println!("evdev node was not opened");
+        failed = true;
+    }
+    if let Some(err) = last.get("last_error").and_then(|v| v.as_str()) {
+        println!("reactive loop error: {err}");
+        failed = true;
+    }
+    if last.get("frames").and_then(|v| v.as_u64()).unwrap_or(0) == 0 {
+        println!("reactive loop wrote no frames");
+        failed = true;
     }
     if last.get("presses").and_then(|v| v.as_u64()).unwrap_or(0) == 0 {
         println!("no key presses were counted; type on the keyboard during the test");
@@ -247,6 +262,9 @@ async fn run_keyboard_test(socket: PathBuf, seconds: u64) -> anyhow::Result<()> 
             .await?;
             println!("restored the previous keyboard effect");
         }
+    }
+    if failed {
+        anyhow::bail!("keyboard-test failed");
     }
     Ok(())
 }
