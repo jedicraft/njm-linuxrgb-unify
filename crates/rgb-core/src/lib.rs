@@ -16,7 +16,7 @@ pub mod store;
 pub use backend::{BackendAvailability, LcdControl, LightingBackend};
 pub use color::Rgb;
 pub use device::{BackendKind, DeviceId, DeviceMatch, DiscoveredDevice, ZoneInfo};
-pub use effect::{DeviceSetting, Effect, LcdSetting, ZoneSetting};
+pub use effect::{DeviceSetting, Effect, KeyboardLayout, LcdSetting, ZoneSetting};
 pub use engine::{ApplyReport, DeviceApplyResult, Engine};
 pub use error::{CoreError, Result};
 pub use ipc::{

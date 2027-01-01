@@ -444,6 +444,7 @@ fn backend_skips_g512_and_applies_static_color() {
                 color: Rgb::DEFAULT_PURPLE,
             }),
             lcd: None,
+            keyboard: Default::default(),
         })
         .unwrap();
 
@@ -479,6 +480,7 @@ fn goliathus_static_write_does_not_send_direct_or_custom_frames() {
                 color: Rgb::new(0, 255, 0),
             }),
             lcd: None,
+            keyboard: Default::default(),
         })
         .unwrap();
 
@@ -514,6 +516,7 @@ fn ene_static_per_led_mode_updates_leds_without_custom_mode() {
                 color: Rgb::new(0, 255, 0),
             }),
             lcd: None,
+            keyboard: Default::default(),
         })
         .unwrap();
 

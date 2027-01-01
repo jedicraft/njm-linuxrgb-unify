@@ -67,6 +67,7 @@ impl Client {
             color: color.to_string(),
             zone: zone.map(|z| z.to_string()),
             preview: false,
+            generation: 0,
         })?;
         Ok(())
     }
@@ -84,6 +85,7 @@ impl Client {
             mode: mode.to_string(),
             color: color.map(|c| c.to_string()),
             preview: false,
+            generation: 0,
         })?;
         Ok(())
     }
@@ -92,6 +94,7 @@ impl Client {
         self.request(&DaemonRequest::SyncAll {
             color: color.to_string(),
             preview: false,
+            generation: 0,
         })?;
         Ok(())
     }

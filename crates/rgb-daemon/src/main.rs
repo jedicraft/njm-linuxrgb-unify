@@ -50,6 +50,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let runtime = Arc::new(Mutex::new(DaemonRuntime::new(config.clone())));
+    runtime.lock().await.keyboard.spawn();
     let socket = config.socket_path.clone();
     let serve_runtime = runtime.clone();
     let serve = ipc_server::serve(&socket, serve_runtime);

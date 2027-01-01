@@ -52,6 +52,44 @@ runtime_dir() {
   fi
 }
 
+list_g810_hooks() {
+  found_g810=0
+  if command -v systemctl >/dev/null 2>&1; then
+    for unit in g810-led.service g810-led-reboot.service; do
+      if systemctl cat "$unit" >/dev/null 2>&1 || systemctl --user cat "$unit" >/dev/null 2>&1; then
+        echo "  systemd unit: $unit"
+        found_g810=1
+      fi
+    done
+    systemctl list-unit-files --no-legend 'g810-led*' 2>/dev/null | while read -r unit _; do
+      [ -n "$unit" ] || continue
+      echo "  systemd unit file: $unit"
+    done
+  fi
+  for rules in /etc/udev/rules.d/*g810* /lib/udev/rules.d/*g810* /usr/lib/udev/rules.d/*g810* \
+    /etc/udev/rules.d/*g810-led* /lib/udev/rules.d/*g810-led*; do
+    [ -e "$rules" ] || continue
+    echo "  udev rule: $rules"
+    found_g810=1
+  done
+  if command -v grep >/dev/null 2>&1; then
+    for rules in /etc/udev/rules.d/*.rules /lib/udev/rules.d/*.rules /usr/lib/udev/rules.d/*.rules; do
+      [ -f "$rules" ] || continue
+      if grep -q 'g810-led' "$rules" 2>/dev/null; then
+        echo "  udev rule invoking g810-led: $rules"
+        found_g810=1
+      fi
+    done
+  fi
+  CONFIG_HOME="$(xdg_config)"
+  for desktop in "$CONFIG_HOME/autostart/"*g810*.desktop "$CONFIG_HOME/autostart/"*G810*.desktop; do
+    [ -e "$desktop" ] || continue
+    echo "  disable autostart file: $desktop"
+    found_g810=1
+  done
+  return 0
+}
+
 print_cutover() {
   CONFIG_HOME="$(xdg_config)"
   echo "Cutover will change the following if they exist:"
@@ -67,18 +105,20 @@ print_cutover() {
       found=1
     fi
     if [ "$(id -u)" -eq 0 ]; then
-      for unit in g810-led.service openrgb.service; do
+      for unit in g810-led.service g810-led-reboot.service openrgb.service; do
         if systemctl cat "$unit" >/dev/null 2>&1; then
           echo "  systemctl disable --now $unit"
           found=1
         fi
       done
     else
-      echo "  if those units are system services, re-run with sudo $0 --cutover to disable g810-led.service / openrgb.service"
+      echo "  if those units are system services, re-run with sudo $0 --cutover to disable g810-led.service / g810-led-reboot.service / openrgb.service"
     fi
   fi
+  echo "g810-led hooks:"
+  list_g810_hooks
   if [ "$found" -eq 0 ]; then
-    echo "  (no OpenRGB autostart or g810-led units were found for this user)"
+    echo "  (no OpenRGB autostart units were found for this user)"
   fi
 }
 
@@ -96,11 +136,50 @@ run_cutover() {
   done
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --user disable --now openrgb.service >/dev/null 2>&1 || true
+    systemctl --user disable --now g810-led.service >/dev/null 2>&1 || true
+    systemctl --user disable --now g810-led-reboot.service >/dev/null 2>&1 || true
     if [ "$(id -u)" -eq 0 ]; then
       systemctl disable --now g810-led.service >/dev/null 2>&1 || true
+      systemctl disable --now g810-led-reboot.service >/dev/null 2>&1 || true
       systemctl disable --now openrgb.service >/dev/null 2>&1 || true
+      for rules in /etc/udev/rules.d/*g810* /etc/udev/rules.d/*g810-led*; do
+        [ -e "$rules" ] || continue
+        mv "$rules" "$rules.disabled-by-rgb-master"
+        echo "Disabled udev rule $rules"
+      done
+      if command -v grep >/dev/null 2>&1; then
+        for rules in /etc/udev/rules.d/*.rules; do
+          [ -f "$rules" ] || continue
+          if grep -q 'g810-led' "$rules" 2>/dev/null; then
+            mv "$rules" "$rules.disabled-by-rgb-master"
+            echo "Disabled udev rule $rules"
+          fi
+        done
+      fi
+      udevadm control --reload-rules >/dev/null 2>&1 || true
     fi
   fi
+  CONFIG_HOME="$(xdg_config)"
+  for desktop in "$CONFIG_HOME/autostart/"*g810*.desktop "$CONFIG_HOME/autostart/"*G810*.desktop; do
+    [ -e "$desktop" ] || continue
+    if grep -q '^Hidden=' "$desktop"; then
+      sed -i 's/^Hidden=.*/Hidden=true/' "$desktop"
+    else
+      printf '\nHidden=true\n' >> "$desktop"
+    fi
+    echo "Disabled $desktop"
+  done
+}
+
+remove_stale_system_binaries() {
+  SYSTEM_PREFIX="${SYSTEM_PREFIX:-/usr/local}"
+  for name in rgb-masterd rgb-master rgb-master-ui; do
+    path="$SYSTEM_PREFIX/bin/$name"
+    if [ -e "$path" ]; then
+      rm -f "$path"
+      echo "Removed stale $path"
+    fi
+  done
 }
 
 install_hooks() {
@@ -109,12 +188,8 @@ install_hooks() {
     exit 1
   fi
   SYSTEM_PREFIX="${SYSTEM_PREFIX:-/usr/local}"
-  install -d "$SYSTEM_PREFIX/bin" "$SYSTEM_PREFIX/lib/rgb-master"
-  if [ -x "$ROOT/target/release/rgb-master" ]; then
-    install -m 0755 "$ROOT/target/release/rgb-masterd" "$SYSTEM_PREFIX/bin/rgb-masterd"
-    install -m 0755 "$ROOT/target/release/rgb-master" "$SYSTEM_PREFIX/bin/rgb-master"
-    install -m 0755 "$ROOT/target/release/rgb-master-ui" "$SYSTEM_PREFIX/bin/rgb-master-ui"
-  fi
+  install -d "$SYSTEM_PREFIX/lib/rgb-master"
+  remove_stale_system_binaries
   install -m 0755 "$ROOT/deploy/rgb-master-hotplug.sh" "$SYSTEM_PREFIX/lib/rgb-master/hotplug"
   install -d /usr/lib/systemd/system-sleep
   install -m 0755 "$ROOT/deploy/rgb-master-sleep.sh" /usr/lib/systemd/system-sleep/rgb-master
@@ -123,13 +198,52 @@ install_hooks() {
     "$ROOT/deploy/99-rgb-master-hotplug.rules" > "$tmp_rules"
   install -m 0644 "$tmp_rules" /etc/udev/rules.d/99-rgb-master-hotplug.rules
   rm -f "$tmp_rules"
+  install -m 0644 "$ROOT/deploy/99-rgb-master-input.rules" /etc/udev/rules.d/99-rgb-master-input.rules
   if command -v udevadm >/dev/null 2>&1; then
     udevadm control --reload-rules || true
   fi
   if command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now rgb-master.service rgb-master-resume.service >/dev/null 2>&1 || true
   fi
-  echo "Installed udev hotplug rule and resume hook for user-session daemons."
+  echo "Installed udev hotplug rule, G512 input uaccess rule, and resume hook for user-session daemons."
+  echo "User binaries stay in the desktop user's prefix; --hooks does not install /usr/local/bin copies."
+  echo "The input rule grants the active seat user read access to the G512/G513 event node only."
+  echo "Users are not added to the input group. Replug the keyboard or log out/in if the node is not yet readable."
+}
+
+install_icons() {
+  DATA_HOME="$1"
+  for size in 32 48 64 128 256; do
+    src="$ROOT/deploy/icons/hicolor/${size}x${size}/apps/rgb-master.png"
+    if [ -f "$src" ]; then
+      install -d "$DATA_HOME/icons/hicolor/${size}x${size}/apps"
+      install -m 0644 "$src" "$DATA_HOME/icons/hicolor/${size}x${size}/apps/rgb-master.png"
+    fi
+  done
+  if [ -f "$ROOT/deploy/icons/hicolor/scalable/apps/rgb-master.svg" ]; then
+    install -d "$DATA_HOME/icons/hicolor/scalable/apps"
+    install -m 0644 "$ROOT/deploy/icons/hicolor/scalable/apps/rgb-master.svg" \
+      "$DATA_HOME/icons/hicolor/scalable/apps/rgb-master.svg"
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f "$DATA_HOME/icons/hicolor" >/dev/null 2>&1 || true
+  fi
+}
+
+warn_if_shadowed() {
+  BINDIR="$1"
+  case ":$PATH:" in
+    *":$BINDIR:"*) ;;
+    *)
+      echo "warning: $BINDIR is not on PATH; add it so shells run the user install instead of an older copy" >&2
+      ;;
+  esac
+  for name in rgb-masterd rgb-master rgb-master-ui; do
+    found="$(command -v "$name" 2>/dev/null || true)"
+    if [ -n "$found" ] && [ "$found" != "$BINDIR/$name" ]; then
+      echo "warning: $found is earlier in PATH than $BINDIR/$name and will shadow the user install" >&2
+    fi
+  done
 }
 
 install_user() {
@@ -185,9 +299,8 @@ install_user() {
   sed -e "s|@BINDIR@|$BINDIR|g" \
       "$ROOT/deploy/rgb-master-ui-autostart.desktop" > "$CONFIG_HOME/autostart/rgb-master-ui.desktop"
 
-  if [ -f "$ROOT/deploy/rgb-master.png" ]; then
-    install -m 0644 "$ROOT/deploy/rgb-master.png" "$DATA_HOME/icons/hicolor/32x32/apps/rgb-master.png"
-  fi
+  install_icons "$DATA_HOME"
+  warn_if_shadowed "$BINDIR"
 
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload || true

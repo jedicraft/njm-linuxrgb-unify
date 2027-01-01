@@ -98,6 +98,7 @@ pub fn import_lianli_json(raw: &str) -> Result<Profile> {
                     zones,
                     effect: None,
                     lcd: None,
+                    keyboard: Default::default(),
                 },
             );
         }
@@ -141,6 +142,7 @@ pub fn import_lianli_json(raw: &str) -> Result<Profile> {
                 zones: Vec::new(),
                 effect: None,
                 lcd: Some(lcd_setting),
+                keyboard: Default::default(),
             });
     }
 

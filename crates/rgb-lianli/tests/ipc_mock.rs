@@ -291,6 +291,7 @@ fn backend_applies_rgb_and_lcd_over_unix_socket() {
             ],
             effect: None,
             lcd: None,
+            keyboard: Default::default(),
         })
         .unwrap();
 

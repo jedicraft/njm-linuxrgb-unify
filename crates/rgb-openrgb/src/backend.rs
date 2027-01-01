@@ -202,6 +202,10 @@ fn apply_to_controller(
             color.unwrap_or(Rgb::DEFAULT_PURPLE),
             None,
         )?,
+        Effect::EchoPress { fill, .. } | Effect::Ripple { fill, .. } => {
+            let color = fill.unwrap_or(Rgb::DEFAULT_PURPLE);
+            apply_named_mode(backend, controller, &["Static", "Direct"], color, None)?
+        }
     };
 
     // Zone LED packets become DeviceUpdateLEDs on some controllers (Razer

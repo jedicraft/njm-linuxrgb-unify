@@ -16,6 +16,7 @@ if [ "$(id -u)" -eq 0 ]; then
   rm -f /etc/systemd/system/rgb-master-resume.service
   rm -f /usr/lib/systemd/system-sleep/rgb-master
   rm -f /etc/udev/rules.d/99-rgb-master-hotplug.rules
+  rm -f /etc/udev/rules.d/99-rgb-master-input.rules
   rm -f /usr/local/bin/rgb-masterd /usr/local/bin/rgb-master /usr/local/bin/rgb-master-ui
   rm -f /usr/local/lib/rgb-master/hotplug
   systemctl daemon-reload >/dev/null 2>&1 || true
@@ -35,6 +36,11 @@ rm -f "$CONFIG_HOME/systemd/user/rgb-master.service"
 rm -f "$CONFIG_HOME/autostart/rgb-master-ui.desktop"
 rm -f "$DATA_HOME/applications/rgb-master.desktop"
 rm -f "$DATA_HOME/icons/hicolor/32x32/apps/rgb-master.png"
+rm -f "$DATA_HOME/icons/hicolor/48x48/apps/rgb-master.png"
+rm -f "$DATA_HOME/icons/hicolor/64x64/apps/rgb-master.png"
+rm -f "$DATA_HOME/icons/hicolor/128x128/apps/rgb-master.png"
+rm -f "$DATA_HOME/icons/hicolor/256x256/apps/rgb-master.png"
+rm -f "$DATA_HOME/icons/hicolor/scalable/apps/rgb-master.svg"
 rm -f "$PREFIX_DIR/bin/rgb-masterd" "$PREFIX_DIR/bin/rgb-master" "$PREFIX_DIR/bin/rgb-master-ui"
 systemctl --user daemon-reload >/dev/null 2>&1 || true
 

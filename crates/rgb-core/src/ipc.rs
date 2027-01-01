@@ -57,6 +57,9 @@ pub enum DaemonRequest {
         /// Live preview: record desired state and return before hardware settles.
         #[serde(default)]
         preview: bool,
+        /// Client write generation. Older values are ignored. 0 lets the daemon assign one.
+        #[serde(default)]
+        generation: u64,
     },
     #[serde(rename = "set-effect")]
     SetEffect {
@@ -68,12 +71,16 @@ pub enum DaemonRequest {
         color: Option<String>,
         #[serde(default)]
         preview: bool,
+        #[serde(default)]
+        generation: u64,
     },
     #[serde(rename = "sync-all")]
     SyncAll {
         color: String,
         #[serde(default)]
         preview: bool,
+        #[serde(default)]
+        generation: u64,
     },
     #[serde(rename = "all-off")]
     AllOff,
@@ -115,6 +122,45 @@ pub enum DaemonRequest {
     Snapshot,
     #[serde(rename = "restore")]
     Restore { snapshot: serde_json::Value },
+    #[serde(rename = "set-keyboard")]
+    SetKeyboard {
+        device: String,
+        effect: crate::effect::Effect,
+        #[serde(default)]
+        preview: bool,
+        #[serde(default)]
+        generation: u64,
+    },
+    #[serde(rename = "keyboard-stats")]
+    KeyboardStats,
+}
+
+/// Live reactive-loop counters. Paths only; never key codes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KeyboardLoopStatus {
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidraw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evdev: Option<String>,
+    #[serde(default)]
+    pub fps: f32,
+    #[serde(default)]
+    pub frames: u64,
+    #[serde(default)]
+    pub writes: u64,
+    #[serde(default)]
+    pub presses: u64,
+    #[serde(default)]
+    pub frames_last_second: u32,
+    #[serde(default)]
+    pub writes_last_second: u32,
+    #[serde(default)]
+    pub presses_last_second: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +181,8 @@ pub struct DaemonStatus {
     pub device_count: usize,
     #[serde(default)]
     pub backends: Vec<BackendStatus>,
+    #[serde(default)]
+    pub keyboard_loop: KeyboardLoopStatus,
 }
 
 /// Combined snapshot used by the tray and window. Cheap enough to poll.
@@ -145,6 +193,19 @@ pub struct UiState {
     pub profiles: Vec<String>,
     pub brightness: u8,
     pub lighting_on: bool,
+    /// Live G512 keyboard effect, when the daemon has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyboard: Option<crate::effect::Effect>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::effect::KeyboardLayout::is_empty"
+    )]
+    pub keyboard_layout: crate::effect::KeyboardLayout,
+    /// Monotonic write generation per device id. Older values must not replace newer ones.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub generations: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub keyboard_loop: KeyboardLoopStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

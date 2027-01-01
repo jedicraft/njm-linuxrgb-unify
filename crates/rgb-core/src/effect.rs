@@ -35,6 +35,53 @@ pub enum Effect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         brightness: Option<u32>,
     },
+    /// Pressed key lights, then fades back to the base layer.
+    EchoPress {
+        #[serde(default = "default_fade_ms")]
+        fade_ms: u32,
+        press_color: Rgb,
+        #[serde(default)]
+        random_color: bool,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        colors: BTreeMap<String, Rgb>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill: Option<Rgb>,
+    },
+    /// Ring spreading from the pressed key across the physical key grid.
+    Ripple {
+        #[serde(default = "default_ripple_ms")]
+        duration_ms: u32,
+        press_color: Rgb,
+        #[serde(default)]
+        random_color: bool,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        colors: BTreeMap<String, Rgb>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill: Option<Rgb>,
+    },
+}
+
+fn default_fade_ms() -> u32 {
+    700
+}
+
+fn default_ripple_ms() -> u32 {
+    900
+}
+
+/// Per-key static layout and named key groups stored on a G512 profile device.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyboardLayout {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys: BTreeMap<String, Rgb>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, Vec<String>>,
+}
+
+impl KeyboardLayout {
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.groups.is_empty()
+    }
 }
 
 fn default_period_ms() -> u16 {
@@ -53,6 +100,32 @@ impl Effect {
             Self::Direct { fill, colors } => fill.or_else(|| colors.values().next().copied()),
             Self::Cycle { .. } => None,
             Self::Mode { color, .. } => *color,
+            Self::EchoPress { fill, colors, .. } | Self::Ripple { fill, colors, .. } => {
+                fill.or_else(|| colors.values().next().copied())
+            }
+        }
+    }
+
+    pub fn is_reactive(&self) -> bool {
+        matches!(self, Self::EchoPress { .. } | Self::Ripple { .. })
+    }
+
+    /// Static / per-key colors that reactive effects paint over.
+    pub fn base_layer(&self) -> Effect {
+        match self {
+            Self::EchoPress { colors, fill, .. } | Self::Ripple { colors, fill, .. } => {
+                if colors.is_empty() {
+                    Effect::Static {
+                        color: fill.unwrap_or(Rgb::DEFAULT_PURPLE),
+                    }
+                } else {
+                    Effect::Direct {
+                        colors: colors.clone(),
+                        fill: *fill,
+                    }
+                }
+            }
+            other => other.clone(),
         }
     }
 }
@@ -102,6 +175,9 @@ pub struct DeviceSetting {
     pub effect: Option<Effect>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lcd: Option<LcdSetting>,
+    /// Optional G512 per-key layout and named groups. Absent on older profiles.
+    #[serde(default, skip_serializing_if = "KeyboardLayout::is_empty")]
+    pub keyboard: KeyboardLayout,
 }
 
 /// Profile device keys are stored as strings and converted to [`crate::device::DeviceId`].
@@ -141,9 +217,66 @@ impl DeviceSetting {
     }
 
     pub fn fallback_effect(&self) -> Effect {
-        self.effect
+        let effect = self
+            .effect
             .clone()
             .or_else(|| self.zones.first().map(|z| z.effect.clone()))
-            .unwrap_or(Effect::Off)
+            .unwrap_or(Effect::Off);
+        merge_keyboard_base(effect, &self.keyboard)
+    }
+}
+
+fn merge_keyboard_base(effect: Effect, keyboard: &KeyboardLayout) -> Effect {
+    if keyboard.keys.is_empty() {
+        return effect;
+    }
+    match effect {
+        Effect::Static { color } => Effect::Direct {
+            colors: keyboard.keys.clone(),
+            fill: Some(color),
+        },
+        Effect::Direct { mut colors, fill } => {
+            for (key, value) in &keyboard.keys {
+                colors.entry(key.clone()).or_insert(*value);
+            }
+            Effect::Direct { colors, fill }
+        }
+        Effect::EchoPress {
+            fade_ms,
+            press_color,
+            random_color,
+            mut colors,
+            fill,
+        } => {
+            for (key, value) in &keyboard.keys {
+                colors.entry(key.clone()).or_insert(*value);
+            }
+            Effect::EchoPress {
+                fade_ms,
+                press_color,
+                random_color,
+                colors,
+                fill,
+            }
+        }
+        Effect::Ripple {
+            duration_ms,
+            press_color,
+            random_color,
+            mut colors,
+            fill,
+        } => {
+            for (key, value) in &keyboard.keys {
+                colors.entry(key.clone()).or_insert(*value);
+            }
+            Effect::Ripple {
+                duration_ms,
+                press_color,
+                random_color,
+                colors,
+                fill,
+            }
+        }
+        other => other,
     }
 }

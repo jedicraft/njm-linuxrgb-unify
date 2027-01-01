@@ -3,16 +3,21 @@
 # Paths are derived from the environment; no usernames are hardcoded.
 set -eu
 
-BIN="${RGB_MASTER_BIN:-}"
-if [ -z "$BIN" ]; then
-  if [ -x /usr/local/bin/rgb-master ]; then
-    BIN=/usr/local/bin/rgb-master
-  elif command -v rgb-master >/dev/null 2>&1; then
-    BIN="$(command -v rgb-master)"
-  else
-    exit 0
+user_bin() {
+  user="$1"
+  if [ -n "${RGB_MASTER_BIN:-}" ] && [ -x "$RGB_MASTER_BIN" ]; then
+    echo "$RGB_MASTER_BIN"
+    return
   fi
-fi
+  home="$(getent passwd "$user" | cut -d: -f6 || true)"
+  if [ -n "$home" ] && [ -x "$home/.local/bin/rgb-master" ]; then
+    echo "$home/.local/bin/rgb-master"
+    return
+  fi
+  if command -v rgb-master >/dev/null 2>&1; then
+    command -v rgb-master
+  fi
+}
 
 for sock in /run/user/*/rgb-master.sock /run/rgb-master/rgb-master.sock; do
   [ -S "$sock" ] || continue
@@ -22,6 +27,8 @@ for sock in /run/user/*/rgb-master.sock /run/rgb-master/rgb-master.sock; do
       uid="${runtime_dir#/run/user/}"
       user="$(getent passwd "$uid" | cut -d: -f1 || true)"
       [ -n "$user" ] || continue
+      BIN="$(user_bin "$user")"
+      [ -n "$BIN" ] && [ -x "$BIN" ] || continue
       if command -v runuser >/dev/null 2>&1; then
         runuser -u "$user" -- env "XDG_RUNTIME_DIR=$runtime_dir" "$BIN" --socket "$sock" hotplug >/dev/null 2>&1 || true
       else
@@ -29,6 +36,11 @@ for sock in /run/user/*/rgb-master.sock /run/rgb-master/rgb-master.sock; do
       fi
       ;;
     *)
+      BIN="${RGB_MASTER_BIN:-}"
+      if [ -z "$BIN" ] && command -v rgb-master >/dev/null 2>&1; then
+        BIN="$(command -v rgb-master)"
+      fi
+      [ -n "$BIN" ] && [ -x "$BIN" ] || continue
       "$BIN" --socket "$sock" hotplug >/dev/null 2>&1 || true
       ;;
   esac

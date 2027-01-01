@@ -29,6 +29,9 @@ fn daemon_request_json_round_trip() {
     let save: DaemonRequest =
         serde_json::from_str(r#"{"method":"save-profile","params":{"name":"night"}}"#).unwrap();
     assert!(matches!(save, DaemonRequest::SaveProfile { .. }));
+
+    let stats: DaemonRequest = serde_json::from_str(r#"{"method":"keyboard-stats"}"#).unwrap();
+    assert!(matches!(stats, DaemonRequest::KeyboardStats));
 }
 
 #[test]

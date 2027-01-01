@@ -1,4 +1,5 @@
 use crate::config::DaemonConfig;
+use crate::keyboard::KeyboardHub;
 use crate::openrgb_launch::gui_without_sdk_reason;
 use rgb_core::backend::BackendAvailability;
 use rgb_core::color::Rgb;
@@ -37,6 +38,11 @@ pub struct DaemonRuntime {
     last_preview: Option<Instant>,
     preview_needs_verify: bool,
     device_cache: Vec<rgb_core::DiscoveredDevice>,
+    pub keyboard: KeyboardHub,
+    generations: BTreeMap<String, u64>,
+    pending_generation: BTreeMap<String, u64>,
+    settle_generation: BTreeMap<String, u64>,
+    settle_devices: Vec<String>,
 }
 
 impl DaemonRuntime {
@@ -66,6 +72,97 @@ impl DaemonRuntime {
             last_preview: None,
             preview_needs_verify: false,
             device_cache: Vec::new(),
+            keyboard: KeyboardHub::new(),
+            generations: BTreeMap::new(),
+            pending_generation: BTreeMap::new(),
+            settle_generation: BTreeMap::new(),
+            settle_devices: Vec::new(),
+        }
+    }
+
+    fn current_generation(&self, device_id: &str) -> u64 {
+        self.generations.get(device_id).copied().unwrap_or(0)
+    }
+
+    fn accept_generation(&mut self, device_id: &str, requested: u64) -> Option<u64> {
+        let current = self.current_generation(device_id);
+        if requested != 0 && requested < current {
+            return None;
+        }
+        let next = if requested == 0 {
+            current + 1
+        } else {
+            requested.max(current + 1)
+        };
+        self.generations.insert(device_id.to_string(), next);
+        Some(next)
+    }
+
+    fn bump_all_generations(&mut self) {
+        let ids: Vec<String> = self
+            .live
+            .as_ref()
+            .map(|profile| {
+                profile
+                    .devices
+                    .values()
+                    .map(|setting| setting.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in ids {
+            let next = self.current_generation(&id) + 1;
+            self.generations.insert(id, next);
+        }
+    }
+
+    fn sync_keyboard_hub(&self) {
+        let g512: Vec<&DeviceSetting> = self
+            .live
+            .as_ref()
+            .map(|profile| {
+                profile
+                    .devices
+                    .values()
+                    .filter(|setting| setting.backend == BackendKind::G512)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if g512.len() > 1 {
+            warn!(
+                entries = g512.len(),
+                "live profile has more than one G512 entry; using the reactive effect if any"
+            );
+        }
+        let effect = g512
+            .iter()
+            .map(|setting| setting.fallback_effect())
+            .find(|effect| effect.is_reactive())
+            .or_else(|| g512.first().map(|setting| setting.fallback_effect()));
+        let reactive = effect.filter(|effect| effect.is_reactive());
+        let previous = self.keyboard.snapshot().effect;
+        if previous != reactive {
+            match &reactive {
+                Some(effect) => info!(?effect, "keyboard reactive effect requested"),
+                None => info!("keyboard reactive effect cleared"),
+            }
+        }
+        self.keyboard.set_desired(reactive, self.brightness);
+    }
+
+    fn ensure_reactive_loop(&self, setting: &DeviceSetting) -> Option<String> {
+        if setting.backend != BackendKind::G512 || !setting.fallback_effect().is_reactive() {
+            return None;
+        }
+        match self
+            .keyboard
+            .wait_until_running(std::time::Duration::from_millis(1500))
+        {
+            Ok(()) => None,
+            Err(err) => {
+                warn!(error = %err, device = %setting.id, "reactive keyboard loop did not start");
+                Some(err)
+            }
         }
     }
 
@@ -75,18 +172,22 @@ impl DaemonRuntime {
         let report = self.apply_live_profile(&profile)?;
         self.active_profile = Some(name.to_string());
         self.live = Some(profile);
+        self.bump_all_generations();
         self.lighting_on = true;
         self.applied_backends = [BackendKind::OpenRgb, BackendKind::LianLi, BackendKind::G512]
             .into_iter()
             .filter(|kind| self.engine.backend_available(*kind))
             .collect();
+        self.sync_keyboard_hub();
         Ok(report)
     }
 
     pub fn reload_and_reapply(&mut self) -> rgb_core::Result<rgb_core::ApplyReport> {
         if let Some(live) = self.live.clone() {
             info!(profile = %live.name, "re-applying live lighting state");
-            return self.apply_live_profile(&live);
+            let report = self.apply_live_profile(&live)?;
+            self.sync_keyboard_hub();
+            return Ok(report);
         }
         let name = self
             .active_profile
@@ -131,18 +232,43 @@ impl DaemonRuntime {
         if self.pending.is_empty() {
             return;
         }
-        let settings: Vec<DeviceSetting> = self.pending.values().cloned().collect();
-        self.pending.clear();
+        let pending = std::mem::take(&mut self.pending);
+        let pending_generation = std::mem::take(&mut self.pending_generation);
+        let mut settings = Vec::new();
+        for (id, setting) in pending {
+            let queued = pending_generation.get(&id).copied().unwrap_or(0);
+            let current = self.current_generation(&id);
+            if queued != 0 && queued < current {
+                continue;
+            }
+            settings.push(setting);
+        }
+        if settings.is_empty() {
+            return;
+        }
         info!(
             source = "preview-flush",
             devices = settings.len(),
             "applying queued lighting writes"
         );
+        let hardware: Vec<DeviceSetting> = settings
+            .iter()
+            .filter(|setting| {
+                !(setting.backend == BackendKind::G512 && setting.fallback_effect().is_reactive())
+            })
+            .cloned()
+            .collect();
         set_verify_writes(false);
-        let _ = self.engine.apply_settings(&settings);
+        rgb_lianli::set_persist_writes(false);
+        if !hardware.is_empty() {
+            let _ = self.engine.apply_settings(&hardware);
+        }
+        rgb_lianli::set_persist_writes(true);
         set_verify_writes(true);
         self.last_preview = Some(Instant::now());
         self.preview_needs_verify = true;
+        self.settle_generation = self.generations.clone();
+        self.settle_devices = settings.iter().map(|setting| setting.id.clone()).collect();
     }
 
     pub fn verify_preview_if_settled(&mut self) {
@@ -155,12 +281,49 @@ impl DaemonRuntime {
         if last.elapsed() < std::time::Duration::from_millis(180) {
             return;
         }
+        if self
+            .settle_generation
+            .iter()
+            .any(|(id, gen)| self.current_generation(id) > *gen)
+        {
+            // A newer write landed after the flush snapshot; do not re-apply older live state.
+            self.preview_needs_verify = false;
+            return;
+        }
         if let Some(live) = self.live.clone() {
-            info!(source = "preview-settle", "re-applying live lighting state");
+            let settings: Vec<DeviceSetting> = live
+                .devices
+                .values()
+                .filter(|setting| {
+                    self.settle_devices.iter().any(|id| {
+                        id == &setting.id
+                            || setting
+                                .match_by
+                                .serial
+                                .as_deref()
+                                .is_some_and(|serial| id.contains(serial))
+                    })
+                })
+                .filter(|setting| {
+                    !(setting.backend == BackendKind::G512
+                        && setting.fallback_effect().is_reactive())
+                })
+                .cloned()
+                .collect();
+            info!(
+                source = "preview-settle",
+                devices = settings.len(),
+                "re-applying changed lighting state"
+            );
             set_verify_writes(true);
-            let _ = self.apply_live_profile(&live);
+            rgb_lianli::set_persist_writes(true);
+            if !settings.is_empty() {
+                let _ = self.engine.apply_settings(&settings);
+            }
+            self.sync_keyboard_hub();
         }
         self.preview_needs_verify = false;
+        self.settle_devices.clear();
     }
 
     pub fn handle(&mut self, request: DaemonRequest) -> DaemonResponse {
@@ -181,7 +344,8 @@ impl DaemonRuntime {
                 color,
                 zone,
                 preview,
-            } => match self.set_color(&device, &color, zone.as_deref(), preview) {
+                generation,
+            } => match self.set_color(&device, &color, zone.as_deref(), preview, generation) {
                 Ok(report) => DaemonResponse::ok(report),
                 Err(err) => DaemonResponse::error(err.to_string()),
             },
@@ -191,13 +355,25 @@ impl DaemonRuntime {
                 mode,
                 color,
                 preview,
+                generation,
             } => {
-                match self.set_effect(&device, zone.as_deref(), &mode, color.as_deref(), preview) {
+                match self.set_effect(
+                    &device,
+                    zone.as_deref(),
+                    &mode,
+                    color.as_deref(),
+                    preview,
+                    generation,
+                ) {
                     Ok(report) => DaemonResponse::ok(report),
                     Err(err) => DaemonResponse::error(err.to_string()),
                 }
             }
-            DaemonRequest::SyncAll { color, preview } => match self.sync_all(&color, preview) {
+            DaemonRequest::SyncAll {
+                color,
+                preview,
+                generation,
+            } => match self.sync_all(&color, preview, generation) {
                 Ok(report) => DaemonResponse::ok(report),
                 Err(err) => DaemonResponse::error(err.to_string()),
             },
@@ -264,6 +440,16 @@ impl DaemonRuntime {
                 Ok(report) => DaemonResponse::ok(report),
                 Err(err) => DaemonResponse::error(err.to_string()),
             },
+            DaemonRequest::SetKeyboard {
+                device,
+                effect,
+                preview,
+                generation,
+            } => match self.set_keyboard(&device, effect, preview, generation) {
+                Ok(report) => DaemonResponse::ok(report),
+                Err(err) => DaemonResponse::error(err.to_string()),
+            },
+            DaemonRequest::KeyboardStats => DaemonResponse::ok(self.keyboard.snapshot().status),
         }
     }
 
@@ -289,6 +475,7 @@ impl DaemonRuntime {
                 backend_status("lianli", lianli),
                 backend_status("g512", g512),
             ],
+            keyboard_loop: self.keyboard.snapshot().status,
         }
     }
 
@@ -385,6 +572,7 @@ impl DaemonRuntime {
                     zones: Vec::new(),
                     effect: Some(restore_openrgb_effect(device, &colors)),
                     lcd: None,
+                    keyboard: Default::default(),
                 };
                 results.push(self.engine.apply_device_setting(&setting));
             }
@@ -444,6 +632,7 @@ impl DaemonRuntime {
                         zones,
                         effect: None,
                         lcd: None,
+                        keyboard: Default::default(),
                     };
                     results.push(self.engine.apply_device_setting(&setting));
                 }
@@ -492,6 +681,7 @@ impl DaemonRuntime {
         color: &str,
         zone: Option<&str>,
         preview: bool,
+        generation: u64,
     ) -> rgb_core::Result<rgb_core::engine::DeviceApplyResult> {
         let rgb = Rgb::from_hex(color)?;
         let setting = self.setting_for(device, zone, Effect::Static { color: rgb })?;
@@ -503,20 +693,62 @@ impl DaemonRuntime {
             preview,
             "applying lighting write"
         );
-        self.commit_setting(setting, preview, true)
+        self.commit_setting(setting, preview, true, generation)
     }
 
     fn ui_state(&mut self) -> UiState {
         let devices = self.refresh_devices();
         let status = self.status_from_cache();
         let profiles = self.store.list().unwrap_or_default();
+        let (keyboard, keyboard_layout) = self.live_keyboard();
+        let mut generations = self.generations.clone();
+        for device in &devices {
+            if generations.contains_key(device.id.as_str()) {
+                continue;
+            }
+            if let Some(live) = &self.live {
+                if let Some(setting) = live.devices.values().find(|setting| {
+                    setting.backend == device.backend
+                        && (setting.id == device.id.as_str()
+                            || setting
+                                .name
+                                .as_deref()
+                                .is_some_and(|name| name.eq_ignore_ascii_case(&device.name)))
+                }) {
+                    if let Some(generation) = self.generations.get(&setting.id).copied() {
+                        generations.insert(device.id.to_string(), generation);
+                    }
+                }
+            }
+        }
         UiState {
             status,
             devices,
             profiles,
             brightness: self.brightness,
             lighting_on: self.lighting_on,
+            keyboard,
+            keyboard_layout,
+            generations,
+            keyboard_loop: self.keyboard.snapshot().status,
         }
+    }
+
+    fn live_keyboard(&self) -> (Option<Effect>, rgb_core::KeyboardLayout) {
+        let Some(live) = &self.live else {
+            return (None, rgb_core::KeyboardLayout::default());
+        };
+        let g512: Vec<&DeviceSetting> = live
+            .devices
+            .values()
+            .filter(|setting| setting.backend == BackendKind::G512)
+            .collect();
+        g512
+            .iter()
+            .find(|setting| setting.fallback_effect().is_reactive())
+            .or(g512.first())
+            .map(|setting| (Some(setting.fallback_effect()), setting.keyboard.clone()))
+            .unwrap_or((None, rgb_core::KeyboardLayout::default()))
     }
 
     fn refresh_devices(&mut self) -> Vec<rgb_core::DiscoveredDevice> {
@@ -608,6 +840,7 @@ impl DaemonRuntime {
         mode: &str,
         color: Option<&str>,
         preview: bool,
+        generation: u64,
     ) -> rgb_core::Result<rgb_core::engine::DeviceApplyResult> {
         let rgb = match color {
             Some(value) => Some(Rgb::from_hex(value)?),
@@ -623,10 +856,20 @@ impl DaemonRuntime {
             preview,
             "applying lighting write"
         );
-        self.commit_setting(setting, preview, !mode.eq_ignore_ascii_case("off"))
+        self.commit_setting(
+            setting,
+            preview,
+            !mode.eq_ignore_ascii_case("off"),
+            generation,
+        )
     }
 
-    fn sync_all(&mut self, color: &str, preview: bool) -> rgb_core::Result<rgb_core::ApplyReport> {
+    fn sync_all(
+        &mut self,
+        color: &str,
+        preview: bool,
+        generation: u64,
+    ) -> rgb_core::Result<rgb_core::ApplyReport> {
         let rgb = Rgb::from_hex(color)?;
         info!(source = "sync-all", color = %rgb.to_hex(), preview, "applying lighting write");
         let devices = if preview {
@@ -637,9 +880,13 @@ impl DaemonRuntime {
         let mut settings = Vec::new();
         for device in devices {
             let setting = setting_from_discovered(&device, Effect::Static { color: rgb });
+            let Some(gen) = self.accept_generation(&setting.id, generation) else {
+                continue;
+            };
             self.remember_setting(setting.clone());
             if preview {
                 self.pending.insert(setting.id.clone(), setting.clone());
+                self.pending_generation.insert(setting.id.clone(), gen);
             }
             settings.push(setting);
         }
@@ -670,6 +917,7 @@ impl DaemonRuntime {
         setting: DeviceSetting,
         preview: bool,
         lighting_on: bool,
+        generation: u64,
     ) -> rgb_core::Result<rgb_core::engine::DeviceApplyResult> {
         info!(
             source = "commit",
@@ -677,11 +925,32 @@ impl DaemonRuntime {
             preview,
             "recording desired lighting state"
         );
+        let Some(gen) = self.accept_generation(&setting.id, generation) else {
+            return Ok(rgb_core::DeviceApplyResult {
+                device_id: setting.id,
+                backend: setting.backend,
+                ok: true,
+                message: "ignored stale generation".into(),
+            });
+        };
         self.remember_setting(setting.clone());
         self.lighting_on = lighting_on;
+        if setting.backend == BackendKind::G512 && !setting.fallback_effect().is_reactive() {
+            rgb_g512::set_reactive_owns_hid(false);
+        }
+        self.sync_keyboard_hub();
         if preview {
             self.pending.insert(setting.id.clone(), setting.clone());
+            self.pending_generation.insert(setting.id.clone(), gen);
             self.last_preview = Some(Instant::now());
+            if let Some(err) = self.ensure_reactive_loop(&setting) {
+                return Ok(rgb_core::DeviceApplyResult {
+                    device_id: setting.id,
+                    backend: setting.backend,
+                    ok: false,
+                    message: err,
+                });
+            }
             return Ok(rgb_core::DeviceApplyResult {
                 device_id: setting.id,
                 backend: setting.backend,
@@ -689,7 +958,12 @@ impl DaemonRuntime {
                 message: "queued".into(),
             });
         }
-        Ok(self.engine.apply_device_setting(&setting))
+        let mut result = self.engine.apply_device_setting(&setting);
+        if let Some(err) = self.ensure_reactive_loop(&setting) {
+            result.ok = false;
+            result.message = err;
+        }
+        Ok(result)
     }
 
     fn all_off(&mut self) -> rgb_core::Result<rgb_core::ApplyReport> {
@@ -745,7 +1019,39 @@ impl DaemonRuntime {
                 results: Vec::new(),
             });
         }
-        self.apply_live_profile(&profile)
+        let report = self.apply_live_profile(&profile)?;
+        self.sync_keyboard_hub();
+        Ok(report)
+    }
+
+    fn set_keyboard(
+        &mut self,
+        device: &str,
+        effect: Effect,
+        preview: bool,
+        generation: u64,
+    ) -> rgb_core::Result<rgb_core::engine::DeviceApplyResult> {
+        let mut setting = self.setting_for(device, None, effect.clone())?;
+        if let Some(live) = &self.live {
+            if let Some(existing) = live.devices.get(&setting.id).or_else(|| {
+                live.devices
+                    .values()
+                    .find(|entry| entry.backend == BackendKind::G512)
+            }) {
+                setting.keyboard = existing.keyboard.clone();
+            }
+        }
+        if let Effect::Direct { colors, .. }
+        | Effect::EchoPress { colors, .. }
+        | Effect::Ripple { colors, .. } = &effect
+        {
+            setting.keyboard.keys = colors.clone();
+        }
+        info!(
+            source = "set-keyboard",
+            device, preview, "applying keyboard lighting write"
+        );
+        self.commit_setting(setting, preview, true, generation)
     }
 
     fn save_profile(
@@ -785,6 +1091,12 @@ impl DaemonRuntime {
     }
 
     fn apply_live_profile(&mut self, profile: &Profile) -> rgb_core::Result<rgb_core::ApplyReport> {
+        let reactive = profile.devices.values().any(|setting| {
+            setting.backend == BackendKind::G512 && setting.fallback_effect().is_reactive()
+        });
+        if !reactive {
+            rgb_g512::set_reactive_owns_hid(false);
+        }
         if self.brightness == 100 {
             return self.engine.apply_profile(profile);
         }
@@ -808,10 +1120,17 @@ impl DaemonRuntime {
                     .owner_of(&rgb_core::DeviceId::new(device))
             })
             .unwrap_or(BackendKind::OpenRgb);
+        let id = matched
+            .map(|d| d.id.to_string())
+            .unwrap_or_else(|| device.to_string());
+        let keyboard = self
+            .live
+            .as_ref()
+            .and_then(|live| live.devices.get(&id))
+            .map(|existing| existing.keyboard.clone())
+            .unwrap_or_default();
         Ok(DeviceSetting {
-            id: matched
-                .map(|d| d.id.to_string())
-                .unwrap_or_else(|| device.to_string()),
+            id,
             name: matched
                 .map(|d| d.name.clone())
                 .or_else(|| Some(device.to_string())),
@@ -861,27 +1180,90 @@ impl DaemonRuntime {
             },
             effect: Some(effect),
             lcd: None,
+            keyboard,
         })
     }
 
     fn remember_setting(&mut self, setting: DeviceSetting) {
         let profile = self.live.get_or_insert_with(|| Profile::new("live"));
-        profile.devices.retain(|id, existing| {
-            id == &setting.id
-                || !(existing
-                    .match_by
-                    .serial
-                    .as_deref()
-                    .zip(setting.match_by.serial.as_deref())
-                    .is_some_and(|(a, b)| a == b)
-                    || existing
-                        .name
-                        .as_deref()
-                        .zip(setting.name.as_deref())
-                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
+        let existing_key = profile.devices.iter().find_map(|(key, existing)| {
+            if same_live_device(key, existing, &setting) {
+                Some(key.clone())
+            } else {
+                None
+            }
         });
-        profile.devices.insert(setting.id.clone(), setting);
+        profile
+            .devices
+            .retain(|key, existing| !same_live_device(key, existing, &setting));
+        let key = existing_key.unwrap_or_else(|| setting.id.clone());
+        profile.devices.insert(key, setting);
     }
+}
+
+fn usb_ids_compatible(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    long.starts_with(short) && long.as_bytes().get(short.len()) == Some(&b':')
+}
+
+fn same_live_device(key: &str, existing: &DeviceSetting, setting: &DeviceSetting) -> bool {
+    if key == setting.id || existing.id == setting.id {
+        return true;
+    }
+    if existing.backend != setting.backend {
+        return false;
+    }
+    // The keyboard profile is keyed `g512` with id `usb:046d:c33c`, while
+    // discovery reports `usb:046d:c33c:<serial>`. Those are the same device.
+    if existing.backend == BackendKind::G512 {
+        return true;
+    }
+    if usb_ids_compatible(key, &setting.id)
+        || usb_ids_compatible(&existing.id, &setting.id)
+        || usb_ids_compatible(key, &existing.id)
+    {
+        return true;
+    }
+    if existing
+        .match_by
+        .serial
+        .as_deref()
+        .zip(setting.match_by.serial.as_deref())
+        .is_some_and(|(a, b)| a == b)
+    {
+        return true;
+    }
+    if existing
+        .match_by
+        .i2c_address
+        .as_deref()
+        .zip(setting.match_by.i2c_address.as_deref())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        return true;
+    }
+    if existing
+        .match_by
+        .location
+        .as_deref()
+        .zip(setting.match_by.location.as_deref())
+        .is_some_and(|(a, b)| a == b)
+    {
+        return true;
+    }
+    // Name-only match is safe only when both sides lack a stronger identity.
+    existing
+        .name
+        .as_deref()
+        .zip(setting.name.as_deref())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        && existing.match_by.serial.is_none()
+        && setting.match_by.serial.is_none()
+        && existing.match_by.i2c_address.is_none()
+        && setting.match_by.i2c_address.is_none()
 }
 
 fn find_device<'a>(
@@ -919,6 +1301,7 @@ fn setting_from_discovered(device: &rgb_core::DiscoveredDevice, effect: Effect) 
             .collect(),
         effect: Some(effect),
         lcd: None,
+        keyboard: Default::default(),
     }
 }
 
@@ -930,6 +1313,8 @@ fn mode_name_for_effect(effect: &Effect, modes: &[String]) -> String {
         Effect::Breathing { .. } => "Breathing",
         Effect::Cycle { .. } => "Rainbow",
         Effect::Mode { name, .. } => name.as_str(),
+        Effect::EchoPress { .. } => "EchoPress",
+        Effect::Ripple { .. } => "Ripple",
     };
     modes
         .iter()
@@ -965,6 +1350,20 @@ fn effect_from_mode(mode: &str, color: Option<Rgb>) -> Effect {
         },
         "cycle" | "rainbow" | "spectrum cycle" | "color cycle" => Effect::Cycle { period_ms: 2000 },
         "direct" => Effect::Direct {
+            colors: Default::default(),
+            fill: color,
+        },
+        "echo-press" | "echo_press" | "echopress" => Effect::EchoPress {
+            fade_ms: 700,
+            press_color: color.unwrap_or(Rgb::new(255, 255, 0)),
+            random_color: false,
+            colors: Default::default(),
+            fill: color,
+        },
+        "ripple" => Effect::Ripple {
+            duration_ms: 900,
+            press_color: color.unwrap_or(Rgb::new(0, 255, 255)),
+            random_color: false,
             colors: Default::default(),
             fill: color,
         },
@@ -1020,6 +1419,38 @@ fn scale_effect(effect: &Effect, percent: u8) -> Effect {
             color: color.map(|c| scale_color(c, percent)),
             speed: *speed,
             brightness: *brightness,
+        },
+        Effect::EchoPress {
+            fade_ms,
+            press_color,
+            random_color,
+            colors,
+            fill,
+        } => Effect::EchoPress {
+            fade_ms: *fade_ms,
+            press_color: scale_color(*press_color, percent),
+            random_color: *random_color,
+            colors: colors
+                .iter()
+                .map(|(k, c)| (k.clone(), scale_color(*c, percent)))
+                .collect(),
+            fill: fill.map(|c| scale_color(c, percent)),
+        },
+        Effect::Ripple {
+            duration_ms,
+            press_color,
+            random_color,
+            colors,
+            fill,
+        } => Effect::Ripple {
+            duration_ms: *duration_ms,
+            press_color: scale_color(*press_color, percent),
+            random_color: *random_color,
+            colors: colors
+                .iter()
+                .map(|(k, c)| (k.clone(), scale_color(*c, percent)))
+                .collect(),
+            fill: fill.map(|c| scale_color(c, percent)),
         },
     }
 }

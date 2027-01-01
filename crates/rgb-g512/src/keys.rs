@@ -15,7 +15,7 @@ pub enum KeyGroup {
     Keys = 0x04,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct KeyAddr(pub u16);
 
 impl KeyAddr {

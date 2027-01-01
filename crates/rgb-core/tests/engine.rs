@@ -82,6 +82,7 @@ fn static_device(id: &str, backend: BackendKind) -> DeviceSetting {
             color: Rgb::DEFAULT_PURPLE,
         }),
         lcd: None,
+        keyboard: Default::default(),
     }
 }
 
@@ -236,6 +237,51 @@ fn sample_profile_lists_eight_devices() {
     assert!(galahad.lcd.is_none());
     let dram = profile.devices.get("dram-70").unwrap();
     assert_eq!(dram.match_by.i2c_address.as_deref(), Some("0x70"));
+}
+
+#[test]
+fn older_profiles_without_keyboard_section_still_load() {
+    let raw = include_str!("../../../profiles/default.toml");
+    let profile: Profile = toml::from_str(raw).unwrap();
+    let g512 = profile.devices.get("g512").unwrap();
+    assert!(g512.keyboard.is_empty());
+    assert!(matches!(g512.effect, Some(rgb_core::Effect::Static { .. })));
+}
+
+#[test]
+fn keyboard_layout_and_echo_press_round_trip() {
+    let raw = r#"
+name = "keys"
+[devices.g512]
+id = "usb:046d:c33c"
+backend = "g512"
+[devices.g512.effect]
+type = "echo-press"
+fade_ms = 650
+press_color = { r = 255, g = 255, b = 0 }
+random_color = false
+fill = { r = 90, g = 35, b = 120 }
+[devices.g512.keyboard.keys]
+w = { r = 0, g = 180, b = 255 }
+[devices.g512.keyboard.groups]
+wasd = ["w", "a", "s", "d"]
+"#;
+    let profile: Profile = toml::from_str(raw).unwrap();
+    profile.validate().unwrap();
+    let g512 = profile.devices.get("g512").unwrap();
+    assert_eq!(g512.keyboard.groups["wasd"], vec!["w", "a", "s", "d"]);
+    match g512.fallback_effect() {
+        rgb_core::Effect::EchoPress {
+            colors, fade_ms, ..
+        } => {
+            assert_eq!(fade_ms, 650);
+            assert_eq!(
+                colors.get("w").copied(),
+                Some(rgb_core::Rgb::new(0, 180, 255))
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
 }
 
 #[test]

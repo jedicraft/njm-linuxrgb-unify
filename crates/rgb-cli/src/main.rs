@@ -78,6 +78,12 @@ enum CommandKind {
         #[arg(long, default_value = "deploy/config.toml")]
         config: PathBuf,
     },
+    /// Run Echo press for a few seconds and print loop, evdev, and frame stats.
+    KeyboardTest {
+        /// How long to leave Echo press active, in seconds.
+        #[arg(long, default_value_t = 10)]
+        seconds: u64,
+    },
 }
 
 #[tokio::main]
@@ -92,15 +98,10 @@ async fn main() -> anyhow::Result<()> {
         config,
     } = args.command
     {
-        return run_smoke(
-            socket,
-            color,
-            restore_g512,
-            hold_ms,
-            profile_dir,
-            config,
-        )
-        .await;
+        return run_smoke(socket, color, restore_g512, hold_ms, profile_dir, config).await;
+    }
+    if let CommandKind::KeyboardTest { seconds } = args.command {
+        return run_keyboard_test(socket, seconds).await;
     }
     let request = match args.command {
         CommandKind::Status => DaemonRequest::Status,
@@ -115,6 +116,7 @@ async fn main() -> anyhow::Result<()> {
             color,
             zone,
             preview: false,
+            generation: 0,
         },
         CommandKind::ImportLianli { path, save_as } => {
             DaemonRequest::ImportLianLi { path, save_as }
@@ -124,7 +126,7 @@ async fn main() -> anyhow::Result<()> {
         }
         CommandKind::Reload => DaemonRequest::Reload,
         CommandKind::Hotplug => DaemonRequest::Hotplug,
-        CommandKind::Smoke { .. } => unreachable!(),
+        CommandKind::Smoke { .. } | CommandKind::KeyboardTest { .. } => unreachable!(),
     };
     let response = send(&socket, &request).await?;
     match response {
@@ -137,6 +139,134 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(1);
         }
     }
+}
+
+async fn run_keyboard_test(socket: PathBuf, seconds: u64) -> anyhow::Result<()> {
+    let devices = expect_ok(send(&socket, &DaemonRequest::Devices).await?)?;
+    let device_list = devices.as_array().cloned().unwrap_or_default();
+    let g512 = device_list.iter().find(|device| {
+        device
+            .get("backend")
+            .and_then(|v| v.as_str())
+            .is_some_and(|backend| backend == "g512")
+    });
+    let Some(g512) = g512 else {
+        anyhow::bail!("G512/G513 was not discovered");
+    };
+    let device_id = g512
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("usb:046d:c33c")
+        .to_string();
+    let state = expect_ok(send(&socket, &DaemonRequest::State).await?)?;
+    let previous = state.get("keyboard").cloned();
+
+    println!("starting Echo press on {device_id} for {seconds}s");
+    println!("type on the G512/G513; key codes are never printed");
+    match send(
+        &socket,
+        &DaemonRequest::SetKeyboard {
+            device: device_id.clone(),
+            effect: rgb_core::Effect::EchoPress {
+                fade_ms: 700,
+                press_color: rgb_core::Rgb::new(255, 255, 0),
+                random_color: false,
+                colors: Default::default(),
+                fill: Some(rgb_core::Rgb::new(90, 35, 120)),
+            },
+            preview: false,
+            generation: 0,
+        },
+    )
+    .await?
+    {
+        DaemonResponse::Ok { data } => {
+            if data.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                anyhow::bail!(
+                    "set-keyboard failed: {}",
+                    data.get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown error")
+                );
+            }
+        }
+        DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+    }
+
+    let mut last = serde_json::Value::Null;
+    for second in 1..=seconds.max(1) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        last = expect_ok(send(&socket, &DaemonRequest::KeyboardStats).await?)?;
+        println!(
+            "t={second}s running={} hidraw={} evdev={} fps={:.1} frames/s={} writes/s={} presses/s={} total_frames={} total_writes={} total_presses={} error={}",
+            last.get("running").and_then(|v| v.as_bool()).unwrap_or(false),
+            last.get("hidraw").and_then(|v| v.as_str()).unwrap_or("none"),
+            last.get("evdev").and_then(|v| v.as_str()).unwrap_or("none"),
+            last.get("fps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            last.get("frames_last_second")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            last.get("writes_last_second")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            last.get("presses_last_second")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            last.get("frames").and_then(|v| v.as_u64()).unwrap_or(0),
+            last.get("writes").and_then(|v| v.as_u64()).unwrap_or(0),
+            last.get("presses").and_then(|v| v.as_u64()).unwrap_or(0),
+            last.get("last_error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("none"),
+        );
+    }
+
+    println!("keyboard-test summary:");
+    println!("{}", serde_json::to_string_pretty(&last)?);
+    let mut failed = false;
+    if last.get("running").and_then(|v| v.as_bool()) != Some(true) {
+        println!("reactive loop did not stay running");
+        failed = true;
+    }
+    if last.get("hidraw").and_then(|v| v.as_str()).is_none() {
+        println!("hidraw node was not opened");
+        failed = true;
+    }
+    if last.get("evdev").and_then(|v| v.as_str()).is_none() {
+        println!("evdev node was not opened");
+        failed = true;
+    }
+    if let Some(err) = last.get("last_error").and_then(|v| v.as_str()) {
+        println!("reactive loop error: {err}");
+        failed = true;
+    }
+    if last.get("frames").and_then(|v| v.as_u64()).unwrap_or(0) == 0 {
+        println!("reactive loop wrote no frames");
+        failed = true;
+    }
+    if last.get("presses").and_then(|v| v.as_u64()).unwrap_or(0) == 0 {
+        println!("no key presses were counted; type on the keyboard during the test");
+    }
+
+    if let Some(effect) = previous {
+        if let Ok(effect) = serde_json::from_value::<rgb_core::Effect>(effect) {
+            let _ = send(
+                &socket,
+                &DaemonRequest::SetKeyboard {
+                    device: device_id,
+                    effect,
+                    preview: false,
+                    generation: 0,
+                },
+            )
+            .await?;
+            println!("restored the previous keyboard effect");
+        }
+    }
+    if failed {
+        anyhow::bail!("keyboard-test failed");
+    }
+    Ok(())
 }
 
 async fn run_smoke(
@@ -201,6 +331,7 @@ async fn run_smoke(
                 color: color.clone(),
                 zone: None,
                 preview: false,
+                generation: 0,
             },
         )
         .await?
@@ -260,6 +391,7 @@ async fn run_smoke(
                     color: restore_g512.clone(),
                     zone: None,
                     preview: false,
+                    generation: 0,
                 },
             )
             .await?;
