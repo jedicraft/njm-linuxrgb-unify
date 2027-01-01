@@ -1,7 +1,10 @@
 use eframe::egui::{self, Color32, RichText};
 use rgb_core::color::Rgb;
 use rgb_core::ipc::DaemonRequest;
-use rgb_ui::{draw_cooling, Client, CoolingView, CoolingWorker, RaiseRequest, UiModel, UiWorker};
+use rgb_ui::{
+    draw_cooling, keep_ime_disabled_on_wayland, prepare_wayland_text_input, Client, CoolingView,
+    CoolingWorker, RaiseRequest, UiModel, UiWorker,
+};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +84,7 @@ impl eframe::App for MasterApp {
             self.model.error = Some(err);
         }
         ctx.request_repaint_after(Duration::from_millis(50));
+        prepare_wayland_text_input(ctx);
         self.raise_window(ctx);
 
         if self.screenshot_menu.is_some() {
@@ -115,6 +119,7 @@ impl eframe::App for MasterApp {
                 }
             }
         }
+        keep_ime_disabled_on_wayland(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {}
