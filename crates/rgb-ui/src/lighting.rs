@@ -21,16 +21,20 @@ pub fn draw_lighting(
     worker: &UiWorker,
     lighting: &mut LightingUi,
 ) {
-    draw_presets(ui, model, worker);
-    ui.add_space(theme::SPACE_MD);
-    if lighting.detail_open {
-        if let Some(view) = model.selected_device().cloned() {
-            draw_device_detail(ui, model, worker, lighting, &view);
-            return;
-        }
-        lighting.detail_open = false;
-    }
-    draw_device_grid(ui, model, lighting);
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            draw_presets(ui, model, worker);
+            ui.add_space(theme::SPACE_MD);
+            if lighting.detail_open {
+                if let Some(view) = model.selected_device().cloned() {
+                    draw_device_detail(ui, model, worker, lighting, &view);
+                    return;
+                }
+                lighting.detail_open = false;
+            }
+            draw_device_grid(ui, model, lighting);
+        });
 }
 
 fn draw_presets(ui: &mut egui::Ui, model: &mut UiModel, worker: &UiWorker) {
@@ -118,8 +122,8 @@ fn draw_device_grid(ui: &mut egui::Ui, model: &mut UiModel, lighting: &mut Light
         widgets::muted(ui, "No devices discovered.");
         return;
     }
-    let card_w = 280.0;
-    let cols = ((ui.available_width() / (card_w + 16.0)).floor() as usize).max(1);
+    let card_w = 280.0_f32.min(ui.available_width().max(200.0));
+    let cols = (((ui.available_width() + 12.0) / (card_w + 12.0)).floor() as usize).max(1);
     egui::ScrollArea::vertical().show(ui, |ui| {
         egui::Grid::new("device-cards")
             .num_columns(cols)
@@ -135,7 +139,13 @@ fn draw_device_grid(ui: &mut egui::Ui, model: &mut UiModel, lighting: &mut Light
                         let response = card_frame(selected).show(ui, |ui| {
                             ui.set_width(card_w - 28.0);
                             ui.set_min_height(140.0);
-                            ui.label(RichText::new(&device.device.name).size(16.0).strong());
+                            widgets::nowrap_label(
+                                ui,
+                                RichText::new(widgets::truncate_label(&device.device.name, 26))
+                                    .size(16.0)
+                                    .strong(),
+                            )
+                            .on_hover_text(&device.device.name);
                             ui.label(
                                 RichText::new(format!(
                                     "{} · {} LEDs",

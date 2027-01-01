@@ -245,6 +245,58 @@ pub fn key_temp<'a>(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeaturedTemp {
+    Cpu,
+    Gpu,
+    Liquid,
+    Board,
+}
+
+pub fn featured_kind(temp: &rgb_coolercontrol::TempLive) -> Option<FeaturedTemp> {
+    let hay = format!("{} {} {}", temp.device_name, temp.label, temp.name).to_ascii_lowercase();
+    if hay.contains("liquid") || hay.contains("coolant") || hay.contains("water") {
+        return Some(FeaturedTemp::Liquid);
+    }
+    if (hay.contains("gpu") || hay.contains("edge"))
+        && !hay.contains("hot")
+        && !hay.contains("mem")
+        && !hay.contains("junction")
+    {
+        return Some(FeaturedTemp::Gpu);
+    }
+    if hay.contains("motherboard") || hay.contains("systin") || hay.contains("board") {
+        return Some(FeaturedTemp::Board);
+    }
+    if (hay.contains("tctl")
+        || hay.contains("cpu temp")
+        || hay.contains("cputin")
+        || hay.contains("cpu"))
+        && !hay.contains("pch")
+        && !hay.contains("calibration")
+    {
+        return Some(FeaturedTemp::Cpu);
+    }
+    None
+}
+
+pub fn featured_temps(
+    temps: &[rgb_coolercontrol::TempLive],
+) -> Vec<(FeaturedTemp, &rgb_coolercontrol::TempLive)> {
+    let mut found = Vec::new();
+    for kind in [
+        FeaturedTemp::Cpu,
+        FeaturedTemp::Gpu,
+        FeaturedTemp::Liquid,
+        FeaturedTemp::Board,
+    ] {
+        if let Some(temp) = temps.iter().find(|temp| featured_kind(temp) == Some(kind)) {
+            found.push((kind, temp));
+        }
+    }
+    found
+}
+
 fn sync_selection(view: &mut CoolingView, live: &CoolingSnapshot) {
     if live.channels.is_empty() {
         view.selected = 0;
@@ -367,10 +419,11 @@ pub fn draw_cooling(ui: &mut egui::Ui, worker: &CoolingWorker, view: &mut Coolin
         ui.colored_label(theme::DANGER, err);
     }
 
-    let Some(snapshot) = view.snapshot.clone() else {
+    let Some(snapshot) = view.snapshot.as_ref() else {
         ui.label("Waiting for CoolerControl status…");
         return;
     };
+    let snapshot = snapshot.clone();
 
     if view.synced_selection != Some(view.selected) {
         if let Some(channel) = snapshot.channels.get(view.selected) {
@@ -395,26 +448,20 @@ pub fn draw_cooling(ui: &mut egui::Ui, worker: &CoolingWorker, view: &mut Coolin
         }
     }
 
-    draw_temps(ui, &snapshot);
-    ui.add_space(theme::SPACE_SM);
     draw_bulk_bar(ui, worker, view, &snapshot);
     ui.add_space(theme::SPACE_SM);
+    if let Some(channel) = snapshot.channels.get(view.selected) {
+        draw_channel_editor(ui, worker, view, &snapshot, channel);
+        ui.add_space(theme::SPACE_SM);
+    }
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        if view.focus_curve {
-            if let Some(channel) = snapshot.channels.get(view.selected).cloned() {
-                draw_channel_editor(ui, worker, view, &snapshot, &channel);
-            }
-            ui.add_space(theme::SPACE_MD);
-            draw_channel_cards(ui, view, &snapshot);
-        } else {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
             draw_channel_cards(ui, view, &snapshot);
             ui.add_space(theme::SPACE_MD);
-            if let Some(channel) = snapshot.channels.get(view.selected).cloned() {
-                draw_channel_editor(ui, worker, view, &snapshot, &channel);
-            }
-        }
-    });
+            draw_temps(ui, &snapshot);
+        });
 
     draw_pump_confirm(ui, worker, view);
 }
@@ -422,20 +469,46 @@ pub fn draw_cooling(ui: &mut egui::Ui, worker: &CoolingWorker, view: &mut Coolin
 fn draw_temps(ui: &mut egui::Ui, snapshot: &CoolingSnapshot) {
     theme::panel_frame().show(ui, |ui| {
         widgets::section_title(ui, "Temperatures");
+        if snapshot.temps.is_empty() {
+            widgets::muted(ui, "No temperatures reported.");
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
-            if snapshot.temps.is_empty() {
-                widgets::muted(ui, "No temperatures reported.");
-            }
-            for temp in &snapshot.temps {
-                theme::raised_frame()
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(&temp.label).strong());
-                        ui.label(format!("{:.1} °C", temp.temp));
-                        ui.small(&temp.device_name);
-                    });
+            for (kind, temp) in featured_temps(&snapshot.temps) {
+                let title = match kind {
+                    FeaturedTemp::Cpu => "CPU",
+                    FeaturedTemp::Gpu => "GPU",
+                    FeaturedTemp::Liquid => "AIO liquid",
+                    FeaturedTemp::Board => "Motherboard",
+                };
+                widgets::temp_chip(
+                    ui,
+                    title,
+                    &format!("{:.1} °C", temp.temp),
+                    &format!(
+                        "{} · {} · {:.1} °C",
+                        temp.label, temp.device_name, temp.temp
+                    ),
+                );
             }
         });
+        egui::CollapsingHeader::new("All sensors")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for temp in &snapshot.temps {
+                        widgets::temp_chip(
+                            ui,
+                            &temp.label,
+                            &format!("{:.1} °C", temp.temp),
+                            &format!(
+                                "{} · {} · {:.1} °C",
+                                temp.label, temp.device_name, temp.temp
+                            ),
+                        );
+                    }
+                });
+            });
     });
 }
 
@@ -497,8 +570,17 @@ fn draw_channel_cards(ui: &mut egui::Ui, view: &mut CoolingView, snapshot: &Cool
         ui.label("No fan or pump channels reported.");
         return;
     }
-    let card_w = 250.0;
-    let cols = ((ui.available_width() / (card_w + 16.0)).floor() as usize).max(1);
+    let width = (ui.ctx().screen_rect().width() - 48.0).min(ui.available_width());
+    let cols = if width < 520.0 {
+        1
+    } else if width < 780.0 {
+        2
+    } else if width < 1040.0 {
+        3
+    } else {
+        4
+    };
+    let card_w = ((width - 12.0 * (cols as f32 - 1.0)) / cols as f32).clamp(180.0, 260.0);
     egui::Grid::new("fan-cards")
         .num_columns(cols)
         .spacing([12.0, 12.0])
@@ -507,7 +589,8 @@ fn draw_channel_cards(ui: &mut egui::Ui, view: &mut CoolingView, snapshot: &Cool
             for (idx, channel) in snapshot.channels.iter().enumerate() {
                 ui.vertical(|ui| {
                     ui.set_width(card_w);
-                    draw_fan_card(ui, view, idx, channel);
+                    ui.set_max_width(card_w);
+                    draw_fan_card(ui, view, idx, channel, card_w);
                 });
                 if (idx + 1) % cols == 0 {
                     ui.end_row();
@@ -516,12 +599,18 @@ fn draw_channel_cards(ui: &mut egui::Ui, view: &mut CoolingView, snapshot: &Cool
         });
 }
 
-fn draw_fan_card(ui: &mut egui::Ui, view: &mut CoolingView, idx: usize, channel: &ChannelLive) {
+fn draw_fan_card(
+    ui: &mut egui::Ui,
+    view: &mut CoolingView,
+    idx: usize,
+    channel: &ChannelLive,
+    card_w: f32,
+) {
     let key = channel_key(channel);
     let selected = view.selected == idx;
     let pump = is_pump(channel);
     let response = card_frame(selected).show(ui, |ui| {
-        ui.set_width(222.0);
+        ui.set_width((card_w - 28.0).max(160.0));
         ui.horizontal(|ui| {
             let mut checked = view.checked.iter().any(|item| item == &key);
             if ui.checkbox(&mut checked, "").changed() {
@@ -534,7 +623,13 @@ fn draw_fan_card(ui: &mut egui::Ui, view: &mut CoolingView, idx: usize, channel:
                 }
             }
             ui.vertical(|ui| {
-                ui.label(RichText::new(&channel.label).size(16.0).strong());
+                widgets::nowrap_label(
+                    ui,
+                    RichText::new(widgets::truncate_label(&channel.label, 18))
+                        .size(16.0)
+                        .strong(),
+                )
+                .on_hover_text(&channel.label);
                 ui.small(format!("{} · {}", channel.device_name, channel.channel));
             });
             if pump {
@@ -582,7 +677,13 @@ fn draw_channel_editor(
 ) {
     theme::panel_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
-            widgets::section_title(ui, &channel.label);
+            widgets::nowrap_label(
+            ui,
+            RichText::new(widgets::truncate_label(&channel.label, 28))
+                .size(18.0)
+                .strong(),
+        )
+        .on_hover_text(&channel.label);
             if is_pump(channel) {
                 ui.label(RichText::new("PUMP").color(PUMP).strong());
             }
@@ -1002,5 +1103,27 @@ mod tests {
         let idle = channel("Front Intake", "fan2");
         assert_eq!(idle.rpm, Some(0));
         assert_eq!(live_mode(&idle), ModeDraft::Bios);
+    }
+
+    #[test]
+    fn featured_temps_pick_cpu_gpu_liquid_and_board_from_a_large_sensor_set() {
+        let snapshot = crate::demo::demo_cooling_snapshot();
+        assert!(snapshot.temps.len() >= 20);
+        assert!(snapshot.channels.len() >= 7);
+        let featured = featured_temps(&snapshot.temps);
+        let kinds: Vec<_> = featured.iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                FeaturedTemp::Cpu,
+                FeaturedTemp::Gpu,
+                FeaturedTemp::Liquid,
+                FeaturedTemp::Board
+            ]
+        );
+        assert!(snapshot
+            .temps
+            .iter()
+            .any(|temp| temp.label.contains("Peci Agent 0 Calibration")));
     }
 }

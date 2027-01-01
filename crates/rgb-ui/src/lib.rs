@@ -16,8 +16,8 @@ pub mod worker;
 
 pub use client::Client;
 pub use cooling::{
-    channel_key, draw_cooling, is_pump, key_temp, live_mode, pump_needs_warning, CoolingView,
-    CoolingWorker, ModeDraft,
+    channel_key, draw_cooling, featured_temps, is_pump, key_temp, live_mode, pump_needs_warning,
+    CoolingView, CoolingWorker, FeaturedTemp, ModeDraft,
 };
 pub use dashboard::draw_dashboard;
 pub use demo::{demo_cooling_snapshot, demo_ui_state};

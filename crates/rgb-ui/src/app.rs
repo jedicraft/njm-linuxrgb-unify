@@ -4,7 +4,7 @@ use rgb_ui::{
     keep_ime_disabled_on_wayland, prepare_wayland_text_input, theme, widgets, Client, CoolingView,
     CoolingWorker, LightingUi, RaiseRequest, UiModel, UiWorker,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppTab {
@@ -49,6 +49,8 @@ pub struct MasterApp {
     frames: u32,
     visible_frames: u32,
     demo_lighting: bool,
+    last_frame: Instant,
+    last_size: Option<egui::Vec2>,
 }
 
 impl MasterApp {
@@ -62,7 +64,8 @@ impl MasterApp {
     ) -> Self {
         let mut model = UiModel::default();
         model.refresh(&client);
-        let demo_lighting = screenshot_window.is_some() && model.devices.is_empty();
+        let demo_lighting =
+            screenshot_view.is_some() || (screenshot_window.is_some() && model.devices.is_empty());
         if demo_lighting {
             model.apply_state(demo_ui_state());
         }
@@ -117,6 +120,8 @@ impl MasterApp {
             frames: 0,
             visible_frames: 0,
             demo_lighting,
+            last_frame: Instant::now(),
+            last_size: None,
         }
     }
 
@@ -142,6 +147,9 @@ impl MasterApp {
 
 impl eframe::App for MasterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let frame_started = Instant::now();
+        let frame_gap = frame_started.saturating_duration_since(self.last_frame);
+        self.last_frame = frame_started;
         self.frames = self.frames.saturating_add(1);
         if ctx.input(|i| i.viewport().close_requested()) {
             tracing::info!("control window close");
@@ -192,6 +200,21 @@ impl eframe::App for MasterApp {
             }
         }
         keep_ime_disabled_on_wayland(ctx);
+        let size = ctx.screen_rect().size();
+        let resized = self
+            .last_size
+            .map(|prev| (prev - size).length() > 0.5)
+            .unwrap_or(false);
+        self.last_size = Some(size);
+        tracing::debug!(
+            frame_ms = frame_started.elapsed().as_secs_f32() * 1000.0,
+            gap_ms = frame_gap.as_secs_f32() * 1000.0,
+            width = size.x,
+            height = size.y,
+            resized,
+            tab = ?self.tab,
+            "ui frame"
+        );
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {}
@@ -217,7 +240,7 @@ impl MasterApp {
         egui::TopBottomPanel::top("toolbar")
             .frame(theme::panel_frame().inner_margin(theme::SPACE_MD))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("rgb-master").size(22.0).strong());
                     ui.add_space(theme::SPACE_MD);
                     if widgets::nav_button(ui, self.tab == AppTab::Dashboard, "Dashboard") {
@@ -229,12 +252,10 @@ impl MasterApp {
                     if widgets::nav_button(ui, self.tab == AppTab::Cooling, "Cooling") {
                         self.tab = AppTab::Cooling;
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(profile) = &self.model.active_profile {
-                            ui.label(format!("profile: {profile}"));
-                        }
-                        widgets::status_chip(ui, "daemon", self.model.connected);
-                    });
+                    widgets::status_chip(ui, "daemon", self.model.connected);
+                    if let Some(profile) = &self.model.active_profile {
+                        widgets::nowrap_label(ui, format!("profile: {profile}"));
+                    }
                 });
             });
 

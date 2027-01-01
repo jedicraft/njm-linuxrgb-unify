@@ -161,12 +161,7 @@ pub fn demo_cooling_snapshot() -> CoolingSnapshot {
             ),
             fan("gpu", "fan1", "GPU Fan", Some(0), Some(0.0), None, None),
         ],
-        temps: vec![
-            temp("cpu", "CPU", "Tctl", "CPU Temp", 54.5),
-            temp("gpu", "GPU", "edge", "GPU Temp", 48.0),
-            temp("galahad", "Galahad II", "liquid", "AIO Liquid", 32.4),
-            temp("nct6798", "nct6798", "AUXTIN0", "Motherboard", 36.0),
-        ],
+        temps: large_demo_temps(),
         profiles: vec![Profile::graph(
             "demo-curve",
             "rgb-master:nct6798:fan1",
@@ -240,6 +235,63 @@ fn fan(
         }),
         owned_profile: None,
     }
+}
+
+pub fn large_demo_temps() -> Vec<TempLive> {
+    vec![
+        temp("cpu", "CPU", "Tctl", "CPU Temp", 54.5),
+        temp("gpu", "GPU", "edge", "GPU Temp", 48.0),
+        temp("galahad", "Galahad II", "liquid", "AIO Liquid", 32.4),
+        temp("nct6798", "nct6798", "SYSTIN", "Systin", 35.0),
+        temp("nct6798", "nct6798", "CPUTIN", "Cputin", 38.5),
+        temp("nct6798", "nct6798", "AUXTIN0", "Motherboard", 36.0),
+        temp("nct6798", "nct6798", "AUXTIN1", "Auxtin1", 19.0),
+        temp("nct6798", "nct6798", "AUXTIN2", "Auxtin2", 30.0),
+        temp("nct6798", "nct6798", "AUXTIN3", "Auxtin3", 32.0),
+        temp("nct6798", "nct6798", "AUXTIN4", "Auxtin4", 51.0),
+        temp("nct6798", "nct6798", "PECI0", "Peci Agent 0", 36.0),
+        temp(
+            "nct6798",
+            "nct6798",
+            "PECI0CAL",
+            "Peci Agent 0 Calibration",
+            36.0,
+        ),
+        temp(
+            "nct6798",
+            "nct6798",
+            "PCH_CHIP",
+            "PCH Chip Temperature",
+            41.0,
+        ),
+        temp("nct6798", "nct6798", "PCH_CPU", "PCH CPU Temperature", 39.0),
+        temp("nct6798", "nct6798", "PCH_MCH", "PCH MCH Temperature", 40.0),
+        temp("nct6798", "nct6798", "TSI0", "TSI0 Temperature", 37.0),
+        temp("gpu", "GPU", "hotspot", "GPU Hot Spot", 56.0),
+        temp("gpu", "GPU", "mem", "GPU Memory Junction", 52.0),
+        temp(
+            "nvme0",
+            "Samsung 990 PRO",
+            "composite",
+            "NVMe Composite",
+            34.0,
+        ),
+        temp(
+            "nvme1",
+            "WD_BLACK SN850X",
+            "composite",
+            "NVMe Composite 2",
+            33.0,
+        ),
+        temp(
+            "nct6798",
+            "nct6798",
+            "AUXTIN5",
+            "Very Long Auxiliary Sensor Name That Should Truncate",
+            28.0,
+        ),
+        temp("nct6798", "nct6798", "INTRUSION0", "Intrusion0", 0.0),
+    ]
 }
 
 fn temp(device_uid: &str, device_name: &str, name: &str, label: &str, temp: f64) -> TempLive {

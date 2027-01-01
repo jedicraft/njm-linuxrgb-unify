@@ -26,12 +26,17 @@ pub fn nav_button(ui: &mut egui::Ui, selected: bool, label: &str) -> bool {
     } else {
         Stroke::new(1.0_f32, BORDER)
     };
+    let width = if ui.available_width() < 820.0 {
+        112.0
+    } else {
+        148.0
+    };
     ui.add(
         egui::Button::new(RichText::new(label).size(18.0).strong().color(TEXT))
             .fill(fill)
             .stroke(stroke)
             .corner_radius(theme::RADIUS_SM)
-            .min_size(egui::vec2(148.0, 40.0)),
+            .min_size(egui::vec2(width, 40.0)),
     )
     .clicked()
 }
@@ -56,6 +61,38 @@ pub fn section_title(ui: &mut egui::Ui, title: &str) {
 
 pub fn muted(ui: &mut egui::Ui, text: impl Into<String>) {
     ui.label(RichText::new(text.into()).color(MUTED));
+}
+
+pub fn truncate_label(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+pub fn nowrap_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+    ui.add(
+        egui::Label::new(text)
+            .wrap_mode(egui::TextWrapMode::Extend)
+            .selectable(false),
+    )
+}
+
+pub fn temp_chip(ui: &mut egui::Ui, title: &str, value: &str, tooltip: &str) {
+    theme::raised_frame()
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                nowrap_label(ui, RichText::new(truncate_label(title, 22)).strong())
+                    .on_hover_text(tooltip);
+                nowrap_label(ui, value);
+            });
+        });
 }
 
 pub fn led_strip(ui: &mut egui::Ui, colors: &[Rgb], height: f32) {
