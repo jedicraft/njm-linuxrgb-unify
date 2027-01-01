@@ -271,6 +271,75 @@ fn preview_acks_stay_fast_with_delayed_openrgb_packets() {
 }
 
 #[test]
+fn stale_preview_and_settle_do_not_restore_the_previous_color() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("rgb-master.sock");
+    let (port, state) = spawn_delayed_mock(Duration::from_millis(4));
+    let _daemon = start_daemon(dir.path(), &socket, port);
+    thread::sleep(Duration::from_millis(400));
+
+    let apply = request(
+        &socket,
+        r#"{"method":"apply","params":{"profile":"default"}}"#,
+    );
+    assert!(apply.contains("\"status\":\"ok\""), "{apply}");
+
+    let device = "openrgb:ASUS ROG MAXIMUS Z790 DARK HERO:BOARD";
+    let first = request(
+        &socket,
+        &format!(
+            r##"{{"method":"set-color","params":{{"device":"{device}","color":"#00FF00","preview":true,"generation":2}}}}"##
+        ),
+    );
+    assert!(first.contains("\"status\":\"ok\""), "{first}");
+
+    let mid = request(&socket, r#"{"method":"state"}"#);
+    assert!(
+        mid.contains("#00FF00") || mid.contains("\"g\":255"),
+        "state after preview must report the new color, got {mid}"
+    );
+
+    let stale = request(
+        &socket,
+        &format!(
+            r##"{{"method":"set-color","params":{{"device":"{device}","color":"#5A2378","preview":true,"generation":1}}}}"##
+        ),
+    );
+    assert!(stale.contains("\"status\":\"ok\""), "{stale}");
+    assert!(
+        stale.contains("ignored stale generation") || stale.contains("\"ok\":true"),
+        "{stale}"
+    );
+
+    let after_stale = request(&socket, r#"{"method":"state"}"#);
+    assert!(
+        after_stale.contains("#00FF00") || after_stale.contains("\"g\":255"),
+        "stale generation must not restore the old color, got {after_stale}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if state.lock().unwrap().colors[0] == Rgb::new(0, 255, 0) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    thread::sleep(Duration::from_millis(350));
+    let last = state.lock().unwrap().colors[0];
+    assert_eq!(
+        last,
+        Rgb::new(0, 255, 0),
+        "settle/commit must not hop back to the pre-preview color, got {last}"
+    );
+
+    let settled = request(&socket, r#"{"method":"state"}"#);
+    assert!(
+        settled.contains("#00FF00") || settled.contains("\"g\":255"),
+        "settled state must keep the newer color, got {settled}"
+    );
+}
+
+#[test]
 fn set_effect_survives_hotplug_reapply() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("rgb-master.sock");

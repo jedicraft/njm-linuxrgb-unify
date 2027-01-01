@@ -77,15 +77,22 @@ impl FromStr for Rgb {
     fn from_str(s: &str) -> Result<Self> {
         let trimmed = s.trim();
         let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
-        if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(CoreError::InvalidColor(s.to_string()));
         }
-        let r =
-            u8::from_str_radix(&hex[0..2], 16).map_err(|_| CoreError::InvalidColor(s.into()))?;
-        let g =
-            u8::from_str_radix(&hex[2..4], 16).map_err(|_| CoreError::InvalidColor(s.into()))?;
-        let b =
-            u8::from_str_radix(&hex[4..6], 16).map_err(|_| CoreError::InvalidColor(s.into()))?;
+        let expanded = if hex.len() == 3 {
+            hex.chars().flat_map(|c| [c, c]).collect::<String>()
+        } else if hex.len() == 6 {
+            hex.to_string()
+        } else {
+            return Err(CoreError::InvalidColor(s.to_string()));
+        };
+        let r = u8::from_str_radix(&expanded[0..2], 16)
+            .map_err(|_| CoreError::InvalidColor(s.into()))?;
+        let g = u8::from_str_radix(&expanded[2..4], 16)
+            .map_err(|_| CoreError::InvalidColor(s.into()))?;
+        let b = u8::from_str_radix(&expanded[4..6], 16)
+            .map_err(|_| CoreError::InvalidColor(s.into()))?;
         Ok(Self { r, g, b })
     }
 }
@@ -98,7 +105,10 @@ mod tests {
     fn parses_hex_with_and_without_hash() {
         assert_eq!(Rgb::from_hex("#5A2378").unwrap(), Rgb::DEFAULT_PURPLE);
         assert_eq!(Rgb::from_hex("5a2378").unwrap(), Rgb::DEFAULT_PURPLE);
+        assert_eq!(Rgb::from_hex("#0f8").unwrap(), Rgb::new(0x00, 0xff, 0x88));
+        assert_eq!(Rgb::from_hex("0F8").unwrap(), Rgb::new(0x00, 0xff, 0x88));
         assert!(Rgb::from_hex("nope").is_err());
+        assert!(Rgb::from_hex("#12").is_err());
     }
 
     #[test]

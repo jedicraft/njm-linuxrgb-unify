@@ -39,6 +39,9 @@ pub struct DaemonRuntime {
     preview_needs_verify: bool,
     device_cache: Vec<rgb_core::DiscoveredDevice>,
     pub keyboard: KeyboardHub,
+    generations: BTreeMap<String, u64>,
+    pending_generation: BTreeMap<String, u64>,
+    settle_generation: BTreeMap<String, u64>,
 }
 
 impl DaemonRuntime {
@@ -69,6 +72,45 @@ impl DaemonRuntime {
             preview_needs_verify: false,
             device_cache: Vec::new(),
             keyboard: KeyboardHub::new(),
+            generations: BTreeMap::new(),
+            pending_generation: BTreeMap::new(),
+            settle_generation: BTreeMap::new(),
+        }
+    }
+
+    fn current_generation(&self, device_id: &str) -> u64 {
+        self.generations.get(device_id).copied().unwrap_or(0)
+    }
+
+    fn accept_generation(&mut self, device_id: &str, requested: u64) -> Option<u64> {
+        let current = self.current_generation(device_id);
+        if requested != 0 && requested < current {
+            return None;
+        }
+        let next = if requested == 0 {
+            current + 1
+        } else {
+            requested.max(current + 1)
+        };
+        self.generations.insert(device_id.to_string(), next);
+        Some(next)
+    }
+
+    fn bump_all_generations(&mut self) {
+        let ids: Vec<String> = self
+            .live
+            .as_ref()
+            .map(|profile| {
+                profile
+                    .devices
+                    .values()
+                    .map(|setting| setting.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in ids {
+            let next = self.current_generation(&id) + 1;
+            self.generations.insert(id, next);
         }
     }
 
@@ -90,6 +132,7 @@ impl DaemonRuntime {
         let report = self.apply_live_profile(&profile)?;
         self.active_profile = Some(name.to_string());
         self.live = Some(profile);
+        self.bump_all_generations();
         self.lighting_on = true;
         self.applied_backends = [BackendKind::OpenRgb, BackendKind::LianLi, BackendKind::G512]
             .into_iter()
@@ -149,8 +192,20 @@ impl DaemonRuntime {
         if self.pending.is_empty() {
             return;
         }
-        let settings: Vec<DeviceSetting> = self.pending.values().cloned().collect();
-        self.pending.clear();
+        let pending = std::mem::take(&mut self.pending);
+        let pending_generation = std::mem::take(&mut self.pending_generation);
+        let mut settings = Vec::new();
+        for (id, setting) in pending {
+            let queued = pending_generation.get(&id).copied().unwrap_or(0);
+            let current = self.current_generation(&id);
+            if queued != 0 && queued < current {
+                continue;
+            }
+            settings.push(setting);
+        }
+        if settings.is_empty() {
+            return;
+        }
         info!(
             source = "preview-flush",
             devices = settings.len(),
@@ -161,6 +216,7 @@ impl DaemonRuntime {
         set_verify_writes(true);
         self.last_preview = Some(Instant::now());
         self.preview_needs_verify = true;
+        self.settle_generation = self.generations.clone();
     }
 
     pub fn verify_preview_if_settled(&mut self) {
@@ -171,6 +227,15 @@ impl DaemonRuntime {
             return;
         };
         if last.elapsed() < std::time::Duration::from_millis(180) {
+            return;
+        }
+        if self
+            .settle_generation
+            .iter()
+            .any(|(id, gen)| self.current_generation(id) > *gen)
+        {
+            // A newer write landed after the flush snapshot; do not re-apply older live state.
+            self.preview_needs_verify = false;
             return;
         }
         if let Some(live) = self.live.clone() {
@@ -199,7 +264,8 @@ impl DaemonRuntime {
                 color,
                 zone,
                 preview,
-            } => match self.set_color(&device, &color, zone.as_deref(), preview) {
+                generation,
+            } => match self.set_color(&device, &color, zone.as_deref(), preview, generation) {
                 Ok(report) => DaemonResponse::ok(report),
                 Err(err) => DaemonResponse::error(err.to_string()),
             },
@@ -209,13 +275,25 @@ impl DaemonRuntime {
                 mode,
                 color,
                 preview,
+                generation,
             } => {
-                match self.set_effect(&device, zone.as_deref(), &mode, color.as_deref(), preview) {
+                match self.set_effect(
+                    &device,
+                    zone.as_deref(),
+                    &mode,
+                    color.as_deref(),
+                    preview,
+                    generation,
+                ) {
                     Ok(report) => DaemonResponse::ok(report),
                     Err(err) => DaemonResponse::error(err.to_string()),
                 }
             }
-            DaemonRequest::SyncAll { color, preview } => match self.sync_all(&color, preview) {
+            DaemonRequest::SyncAll {
+                color,
+                preview,
+                generation,
+            } => match self.sync_all(&color, preview, generation) {
                 Ok(report) => DaemonResponse::ok(report),
                 Err(err) => DaemonResponse::error(err.to_string()),
             },
@@ -286,7 +364,8 @@ impl DaemonRuntime {
                 device,
                 effect,
                 preview,
-            } => match self.set_keyboard(&device, effect, preview) {
+                generation,
+            } => match self.set_keyboard(&device, effect, preview, generation) {
                 Ok(report) => DaemonResponse::ok(report),
                 Err(err) => DaemonResponse::error(err.to_string()),
             },
@@ -520,6 +599,7 @@ impl DaemonRuntime {
         color: &str,
         zone: Option<&str>,
         preview: bool,
+        generation: u64,
     ) -> rgb_core::Result<rgb_core::engine::DeviceApplyResult> {
         let rgb = Rgb::from_hex(color)?;
         let setting = self.setting_for(device, zone, Effect::Static { color: rgb })?;
@@ -531,7 +611,7 @@ impl DaemonRuntime {
             preview,
             "applying lighting write"
         );
-        self.commit_setting(setting, preview, true)
+        self.commit_setting(setting, preview, true, generation)
     }
 
     fn ui_state(&mut self) -> UiState {
@@ -547,6 +627,7 @@ impl DaemonRuntime {
             lighting_on: self.lighting_on,
             keyboard,
             keyboard_layout,
+            generations: self.generations.clone(),
         }
     }
 
@@ -650,6 +731,7 @@ impl DaemonRuntime {
         mode: &str,
         color: Option<&str>,
         preview: bool,
+        generation: u64,
     ) -> rgb_core::Result<rgb_core::engine::DeviceApplyResult> {
         let rgb = match color {
             Some(value) => Some(Rgb::from_hex(value)?),
@@ -665,10 +747,20 @@ impl DaemonRuntime {
             preview,
             "applying lighting write"
         );
-        self.commit_setting(setting, preview, !mode.eq_ignore_ascii_case("off"))
+        self.commit_setting(
+            setting,
+            preview,
+            !mode.eq_ignore_ascii_case("off"),
+            generation,
+        )
     }
 
-    fn sync_all(&mut self, color: &str, preview: bool) -> rgb_core::Result<rgb_core::ApplyReport> {
+    fn sync_all(
+        &mut self,
+        color: &str,
+        preview: bool,
+        generation: u64,
+    ) -> rgb_core::Result<rgb_core::ApplyReport> {
         let rgb = Rgb::from_hex(color)?;
         info!(source = "sync-all", color = %rgb.to_hex(), preview, "applying lighting write");
         let devices = if preview {
@@ -679,9 +771,13 @@ impl DaemonRuntime {
         let mut settings = Vec::new();
         for device in devices {
             let setting = setting_from_discovered(&device, Effect::Static { color: rgb });
+            let Some(gen) = self.accept_generation(&setting.id, generation) else {
+                continue;
+            };
             self.remember_setting(setting.clone());
             if preview {
                 self.pending.insert(setting.id.clone(), setting.clone());
+                self.pending_generation.insert(setting.id.clone(), gen);
             }
             settings.push(setting);
         }
@@ -712,6 +808,7 @@ impl DaemonRuntime {
         setting: DeviceSetting,
         preview: bool,
         lighting_on: bool,
+        generation: u64,
     ) -> rgb_core::Result<rgb_core::engine::DeviceApplyResult> {
         info!(
             source = "commit",
@@ -719,6 +816,14 @@ impl DaemonRuntime {
             preview,
             "recording desired lighting state"
         );
+        let Some(gen) = self.accept_generation(&setting.id, generation) else {
+            return Ok(rgb_core::DeviceApplyResult {
+                device_id: setting.id,
+                backend: setting.backend,
+                ok: true,
+                message: "ignored stale generation".into(),
+            });
+        };
         self.remember_setting(setting.clone());
         self.lighting_on = lighting_on;
         if setting.backend == BackendKind::G512 && !setting.fallback_effect().is_reactive() {
@@ -727,6 +832,7 @@ impl DaemonRuntime {
         self.sync_keyboard_hub();
         if preview {
             self.pending.insert(setting.id.clone(), setting.clone());
+            self.pending_generation.insert(setting.id.clone(), gen);
             self.last_preview = Some(Instant::now());
             return Ok(rgb_core::DeviceApplyResult {
                 device_id: setting.id,
@@ -801,6 +907,7 @@ impl DaemonRuntime {
         device: &str,
         effect: Effect,
         preview: bool,
+        generation: u64,
     ) -> rgb_core::Result<rgb_core::engine::DeviceApplyResult> {
         let mut setting = self.setting_for(device, None, effect.clone())?;
         if let Some(live) = &self.live {
@@ -822,7 +929,7 @@ impl DaemonRuntime {
             source = "set-keyboard",
             device, preview, "applying keyboard lighting write"
         );
-        self.commit_setting(setting, preview, true)
+        self.commit_setting(setting, preview, true, generation)
     }
 
     fn save_profile(
@@ -957,22 +1064,65 @@ impl DaemonRuntime {
 
     fn remember_setting(&mut self, setting: DeviceSetting) {
         let profile = self.live.get_or_insert_with(|| Profile::new("live"));
-        profile.devices.retain(|id, existing| {
-            id == &setting.id
-                || !(existing
-                    .match_by
-                    .serial
-                    .as_deref()
-                    .zip(setting.match_by.serial.as_deref())
-                    .is_some_and(|(a, b)| a == b)
-                    || existing
-                        .name
-                        .as_deref()
-                        .zip(setting.name.as_deref())
-                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
+        let existing_key = profile.devices.iter().find_map(|(key, existing)| {
+            if same_live_device(key, existing, &setting) {
+                Some(key.clone())
+            } else {
+                None
+            }
         });
-        profile.devices.insert(setting.id.clone(), setting);
+        profile
+            .devices
+            .retain(|key, existing| !same_live_device(key, existing, &setting));
+        let key = existing_key.unwrap_or_else(|| setting.id.clone());
+        profile.devices.insert(key, setting);
     }
+}
+
+fn same_live_device(key: &str, existing: &DeviceSetting, setting: &DeviceSetting) -> bool {
+    if key == setting.id || existing.id == setting.id {
+        return true;
+    }
+    if existing.backend != setting.backend {
+        return false;
+    }
+    if existing
+        .match_by
+        .serial
+        .as_deref()
+        .zip(setting.match_by.serial.as_deref())
+        .is_some_and(|(a, b)| a == b)
+    {
+        return true;
+    }
+    if existing
+        .match_by
+        .i2c_address
+        .as_deref()
+        .zip(setting.match_by.i2c_address.as_deref())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        return true;
+    }
+    if existing
+        .match_by
+        .location
+        .as_deref()
+        .zip(setting.match_by.location.as_deref())
+        .is_some_and(|(a, b)| a == b)
+    {
+        return true;
+    }
+    // Name-only match is safe only when both sides lack a stronger identity.
+    existing
+        .name
+        .as_deref()
+        .zip(setting.name.as_deref())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        && existing.match_by.serial.is_none()
+        && setting.match_by.serial.is_none()
+        && existing.match_by.i2c_address.is_none()
+        && setting.match_by.i2c_address.is_none()
 }
 
 fn find_device<'a>(

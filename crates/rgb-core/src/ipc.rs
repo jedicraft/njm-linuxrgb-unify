@@ -57,6 +57,9 @@ pub enum DaemonRequest {
         /// Live preview: record desired state and return before hardware settles.
         #[serde(default)]
         preview: bool,
+        /// Client write generation. Older values are ignored. 0 lets the daemon assign one.
+        #[serde(default)]
+        generation: u64,
     },
     #[serde(rename = "set-effect")]
     SetEffect {
@@ -68,12 +71,16 @@ pub enum DaemonRequest {
         color: Option<String>,
         #[serde(default)]
         preview: bool,
+        #[serde(default)]
+        generation: u64,
     },
     #[serde(rename = "sync-all")]
     SyncAll {
         color: String,
         #[serde(default)]
         preview: bool,
+        #[serde(default)]
+        generation: u64,
     },
     #[serde(rename = "all-off")]
     AllOff,
@@ -121,6 +128,8 @@ pub enum DaemonRequest {
         effect: crate::effect::Effect,
         #[serde(default)]
         preview: bool,
+        #[serde(default)]
+        generation: u64,
     },
 }
 
@@ -160,6 +169,9 @@ pub struct UiState {
         skip_serializing_if = "crate::effect::KeyboardLayout::is_empty"
     )]
     pub keyboard_layout: crate::effect::KeyboardLayout,
+    /// Monotonic write generation per device id. Older values must not replace newer ones.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub generations: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

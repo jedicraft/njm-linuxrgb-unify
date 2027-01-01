@@ -92,15 +92,7 @@ async fn main() -> anyhow::Result<()> {
         config,
     } = args.command
     {
-        return run_smoke(
-            socket,
-            color,
-            restore_g512,
-            hold_ms,
-            profile_dir,
-            config,
-        )
-        .await;
+        return run_smoke(socket, color, restore_g512, hold_ms, profile_dir, config).await;
     }
     let request = match args.command {
         CommandKind::Status => DaemonRequest::Status,
@@ -115,6 +107,7 @@ async fn main() -> anyhow::Result<()> {
             color,
             zone,
             preview: false,
+            generation: 0,
         },
         CommandKind::ImportLianli { path, save_as } => {
             DaemonRequest::ImportLianLi { path, save_as }
@@ -201,6 +194,7 @@ async fn run_smoke(
                 color: color.clone(),
                 zone: None,
                 preview: false,
+                generation: 0,
             },
         )
         .await?
@@ -260,6 +254,7 @@ async fn run_smoke(
                     color: restore_g512.clone(),
                     zone: None,
                     preview: false,
+                    generation: 0,
                 },
             )
             .await?;
