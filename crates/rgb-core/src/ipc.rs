@@ -161,6 +161,18 @@ pub struct KeyboardLoopStatus {
     pub presses_last_second: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Raw `input_event` records read from every opened keyboard node. No key codes.
+    #[serde(default)]
+    pub raw_events: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evdev_nodes: Vec<EvdevNodeStats>,
+}
+
+/// Per-node raw event counts. Paths only; never key codes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EvdevNodeStats {
+    pub path: String,
+    pub raw_events: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
