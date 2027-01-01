@@ -1,6 +1,6 @@
 //! G512/G513 evdev discovery and press events.
 //!
-//! Privacy: the input node is opened only while a reactive effect is active.
+//! Privacy: input nodes are opened only while a reactive effect is active.
 //! Key codes are mapped to LED ids immediately and never logged or stored.
 
 use rgb_g512::keys::{KeyAddr, PID_G512, PID_G513, VID};
@@ -11,8 +11,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 const EV_KEY: u16 = 0x01;
-const KEY_A: u16 = 30;
-const INPUT_EVENT_LEN: usize = 24;
+const EV_SYN: u16 = 0x00;
+/// 64-bit Linux `struct input_event`: timeval (16) + type (2) + code (2) + value (4).
+pub const INPUT_EVENT_LEN: usize = 24;
+const READ_EVENTS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyboardEventNode {
@@ -20,24 +22,28 @@ pub struct KeyboardEventNode {
     pub name: String,
 }
 
-/// Locate the G512/G513 keyboard event node by USB VID/PID. Event numbers are
+/// Locate every G512/G513 event node that reports EV_KEY. Event numbers are
 /// never hardcoded; discovery walks sysfs so replug and renumbering work.
-pub fn find_keyboard_event() -> io::Result<Option<KeyboardEventNode>> {
+pub fn find_keyboard_events() -> io::Result<Vec<KeyboardEventNode>> {
     let class = std::env::var_os("RGB_MASTER_INPUT_CLASS")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/sys/class/input"));
     let dev_root = std::env::var_os("RGB_MASTER_DEV_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/dev"));
-    find_keyboard_event_in(&class, &dev_root)
+    find_keyboard_events_in(&class, &dev_root)
 }
 
-pub fn find_keyboard_event_in(
+pub fn find_keyboard_event() -> io::Result<Option<KeyboardEventNode>> {
+    Ok(find_keyboard_events()?.into_iter().next())
+}
+
+pub fn find_keyboard_events_in(
     class_input: &Path,
     dev_root: &Path,
-) -> io::Result<Option<KeyboardEventNode>> {
+) -> io::Result<Vec<KeyboardEventNode>> {
     if !class_input.exists() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let mut candidates = Vec::new();
     for entry in fs::read_dir(class_input)? {
@@ -54,7 +60,16 @@ pub fn find_keyboard_event_in(
         }
     }
     candidates.sort_by_key(rank);
-    Ok(candidates.into_iter().next())
+    Ok(candidates)
+}
+
+pub fn find_keyboard_event_in(
+    class_input: &Path,
+    dev_root: &Path,
+) -> io::Result<Option<KeyboardEventNode>> {
+    Ok(find_keyboard_events_in(class_input, dev_root)?
+        .into_iter()
+        .next())
 }
 
 fn inspect_event(sys_event: &Path, devnode: &Path) -> Option<KeyboardEventNode> {
@@ -64,7 +79,7 @@ fn inspect_event(sys_event: &Path, devnode: &Path) -> Option<KeyboardEventNode> 
     if vid != VID || (pid != PID_G512 && pid != PID_G513) {
         return None;
     }
-    if !has_key_a(&resolved) {
+    if !has_ev_key(&resolved) {
         return None;
     }
     let name = fs::read_to_string(resolved.join("name"))
@@ -109,35 +124,59 @@ fn read_vid_pid(start: &Path) -> Option<(u16, u16)> {
     None
 }
 
+fn has_ev_key(device: &Path) -> bool {
+    let path = device.join("capabilities/ev");
+    let Ok(raw) = fs::read_to_string(path) else {
+        // If the capability file cannot be read, keep KEY_A as a fallback so a
+        // keyboard node is not dropped, and still accept nodes we cannot classify.
+        return has_key_a(device);
+    };
+    bitmask_has_bit(raw.trim(), EV_KEY)
+}
+
 fn has_key_a(device: &Path) -> bool {
     let path = device.join("capabilities/key");
     let Ok(raw) = fs::read_to_string(path) else {
         return true;
     };
-    bitmask_has_key(raw.trim(), KEY_A)
+    bitmask_has_bit(raw.trim(), 30)
 }
 
-fn bitmask_has_key(raw: &str, key: u16) -> bool {
+fn bitmask_has_bit(raw: &str, bit: u16) -> bool {
     let words: Vec<&str> = raw.split_whitespace().collect();
     if words.is_empty() {
         return false;
     }
-    // sysfs prints the highest word first.
-    let bits_per_word = (std::mem::size_of::<usize>() * 8) as u16;
-    let index_from_low = key / bits_per_word;
+    // sysfs prints the highest word first. A 64-bit kernel uses 64-bit words;
+    // a 32-bit kernel uses 32-bit words. Detect width from the longest word,
+    // and treat a short last word as belonging to the low bits either way.
+    let bits_per_word = if words.iter().any(|word| word.len() > 8) {
+        64
+    } else {
+        32
+    };
+    let index_from_low = bit / bits_per_word;
     let Some(word) = words.iter().rev().nth(index_from_low as usize) else {
         return false;
     };
     let Ok(value) = u64::from_str_radix(word, 16) else {
         return false;
     };
-    value & (1u64 << (key % bits_per_word)) != 0
+    value & (1u64 << (bit % bits_per_word)) != 0
 }
 
 /// Shared, non-exclusive reader. Never calls EVIOCGRAB.
 pub struct EvdevKeyboard {
     file: File,
     path: PathBuf,
+    pending: Vec<u8>,
+    raw_events: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct PollResult {
+    pub presses: Vec<KeyAddr>,
+    pub raw_events: u64,
 }
 
 impl EvdevKeyboard {
@@ -149,6 +188,8 @@ impl EvdevKeyboard {
         Ok(Self {
             file,
             path: path.to_path_buf(),
+            pending: Vec::new(),
+            raw_events: 0,
         })
     }
 
@@ -156,25 +197,44 @@ impl EvdevKeyboard {
         &self.path
     }
 
+    pub fn raw_events(&self) -> u64 {
+        self.raw_events
+    }
+
     /// Drain pending events and return LED ids for key-down events only.
     /// Raw codes are discarded before this function returns.
-    pub fn poll_presses(&mut self) -> io::Result<Vec<KeyAddr>> {
-        let mut presses = Vec::new();
-        let mut buf = [0u8; INPUT_EVENT_LEN];
+    pub fn poll_presses(&mut self) -> io::Result<PollResult> {
+        let mut buf = [0u8; INPUT_EVENT_LEN * READ_EVENTS];
         loop {
             match self.file.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) if n == INPUT_EVENT_LEN => {
-                    if let Some(addr) = press_from_event(&buf) {
-                        presses.push(addr);
-                    }
-                }
-                Ok(_) => break,
+                Ok(n) => self.pending.extend_from_slice(&buf[..n]),
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                 Err(err) => return Err(err),
             }
         }
-        Ok(presses)
+        let parsed = parse_presses(&self.pending);
+        let consumed = parsed.raw_events as usize * INPUT_EVENT_LEN;
+        self.pending.drain(..consumed.min(self.pending.len()));
+        self.raw_events += parsed.raw_events;
+        Ok(parsed)
+    }
+}
+
+/// Parse complete `input_event` records. Incomplete trailing bytes are ignored
+/// by the caller, which keeps them for the next read.
+pub fn parse_presses(bytes: &[u8]) -> PollResult {
+    let mut presses = Vec::new();
+    let mut raw_events = 0u64;
+    for chunk in bytes.as_chunks::<INPUT_EVENT_LEN>().0 {
+        raw_events += 1;
+        if let Some(addr) = press_from_event(chunk) {
+            presses.push(addr);
+        }
+    }
+    PollResult {
+        presses,
+        raw_events,
     }
 }
 
@@ -182,7 +242,10 @@ fn press_from_event(buf: &[u8; INPUT_EVENT_LEN]) -> Option<KeyAddr> {
     let type_ = u16::from_ne_bytes(buf[16..18].try_into().ok()?);
     let code = u16::from_ne_bytes(buf[18..20].try_into().ok()?);
     let value = i32::from_ne_bytes(buf[20..24].try_into().ok()?);
-    if type_ != EV_KEY || value != 1 {
+    // value 1 is a press. value 2 is auto-repeat and is ignored so a held key
+    // does not retrigger the effect. EV_SYN and releases are counted as raw
+    // events only.
+    if type_ == EV_SYN || type_ != EV_KEY || value != 1 {
         return None;
     }
     addr_from_linux_key(code)
@@ -191,4 +254,13 @@ fn press_from_event(buf: &[u8; INPUT_EVENT_LEN]) -> Option<KeyAddr> {
 fn libc_nonblock() -> i32 {
     // O_NONBLOCK on Linux.
     0o4000
+}
+
+/// Build one native-endian `input_event` for tests. The timeval bytes are zero.
+pub fn encode_input_event(event_type: u16, code: u16, value: i32) -> [u8; INPUT_EVENT_LEN] {
+    let mut buf = [0u8; INPUT_EVENT_LEN];
+    buf[16..18].copy_from_slice(&event_type.to_ne_bytes());
+    buf[18..20].copy_from_slice(&code.to_ne_bytes());
+    buf[20..24].copy_from_slice(&value.to_ne_bytes());
+    buf
 }

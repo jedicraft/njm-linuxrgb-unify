@@ -1,14 +1,15 @@
 //! Reactive G512 frame loop. Opens evdev only while echo-press or ripple is active.
 
-use crate::evdev::{find_keyboard_event, EvdevKeyboard};
+use crate::evdev::{find_keyboard_events, EvdevKeyboard};
 use rgb_core::color::Rgb;
 use rgb_core::effect::Effect;
-use rgb_core::ipc::KeyboardLoopStatus;
+use rgb_core::ipc::{EvdevNodeStats, KeyboardLoopStatus};
 use rgb_g512::frame::FrameWriter;
 use rgb_g512::reactive::{base_from_effect, ReactiveConfig, ReactiveRenderer};
 use rgb_g512::transport::{find_keyboards, HidrawTransport};
 use rgb_g512::{conflict_warning, KeyAddr};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -136,10 +137,9 @@ fn run_loop(hub: Arc<Mutex<HubState>>) {
                     let mut state = hub.lock().unwrap();
                     state.snapshot.status.running = true;
                     state.snapshot.status.hidraw = Some(opened.hidraw.display().to_string());
-                    state.snapshot.status.evdev = opened
-                        .input
-                        .as_ref()
-                        .map(|dev| dev.path().display().to_string());
+                    state.snapshot.status.evdev = Some(opened.input_path());
+                    state.snapshot.status.raw_events = opened.raw_events();
+                    state.snapshot.status.evdev_nodes = opened.node_stats();
                     state.snapshot.status.last_error = opened.input_error.clone();
                     session = Some(opened);
                 }
@@ -191,6 +191,7 @@ fn run_loop(hub: Arc<Mutex<HubState>>) {
                 frames = frames_in_window,
                 writes = writes_in_window,
                 presses = presses_in_window,
+                raw_events = active.raw_events(),
                 fps,
                 writes_per_sec,
                 "reactive keyboard frames written"
@@ -201,10 +202,9 @@ fn run_loop(hub: Arc<Mutex<HubState>>) {
             state.snapshot.reports_per_press = active.last_reports;
             state.snapshot.status.running = true;
             state.snapshot.status.hidraw = Some(active.hidraw.display().to_string());
-            state.snapshot.status.evdev = active
-                .input
-                .as_ref()
-                .map(|dev| dev.path().display().to_string());
+            state.snapshot.status.evdev = Some(active.input_path());
+            state.snapshot.status.raw_events = active.raw_events();
+            state.snapshot.status.evdev_nodes = active.node_stats();
             state.snapshot.status.fps = fps;
             state.snapshot.status.frames = active.frames;
             state.snapshot.status.writes = active.writes;
@@ -232,7 +232,7 @@ struct TickResult {
 
 struct Session {
     writer: FrameWriter<HidrawTransport>,
-    input: Option<EvdevKeyboard>,
+    inputs: Vec<EvdevKeyboard>,
     input_error: Option<String>,
     renderer: ReactiveRenderer,
     config: ReactiveConfig,
@@ -268,23 +268,19 @@ impl Session {
             reports,
             "exited onboard keyboard effect and wrote reactive base layer"
         );
-        let (input, input_error) = match open_input() {
-            Ok(Some(dev)) => {
-                info!(path = %dev.path().display(), "opened G512 evdev node");
-                (Some(dev), None)
-            }
-            Ok(None) => {
-                warn!("G512 evdev node not found");
-                (None, Some("G512 evdev node not found".into()))
-            }
-            Err(err) => {
-                warn!(error = %err, "could not open G512 evdev node");
-                (None, Some(err))
-            }
-        };
+        let (inputs, input_error) = open_inputs();
+        for dev in &inputs {
+            info!(path = %dev.path().display(), "opened G512 evdev node");
+        }
+        if inputs.is_empty() {
+            warn!(
+                error = input_error.as_deref().unwrap_or("G512 evdev node not found"),
+                "G512 evdev node not found"
+            );
+        }
         Ok(Self {
             writer,
-            input,
+            inputs,
             input_error,
             renderer,
             config,
@@ -317,43 +313,59 @@ impl Session {
     }
 
     fn input_path(&self) -> String {
-        self.input
-            .as_ref()
+        if self.inputs.is_empty() {
+            return "none".into();
+        }
+        self.inputs
+            .iter()
             .map(|dev| dev.path().display().to_string())
-            .unwrap_or_else(|| "none".into())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn raw_events(&self) -> u64 {
+        self.inputs.iter().map(EvdevKeyboard::raw_events).sum()
+    }
+
+    fn node_stats(&self) -> Vec<EvdevNodeStats> {
+        self.inputs
+            .iter()
+            .map(|dev| EvdevNodeStats {
+                path: dev.path().display().to_string(),
+                raw_events: dev.raw_events(),
+            })
+            .collect()
     }
 
     fn tick(&mut self, now_ms: u64) -> Result<TickResult, String> {
-        if self.input.is_none() {
-            match open_input() {
-                Ok(Some(dev)) => {
-                    info!(path = %dev.path().display(), "opened G512 evdev node");
-                    self.input = Some(dev);
-                    self.input_error = None;
-                }
-                Ok(None) => {
-                    self.input_error = Some("G512 evdev node not found".into());
-                }
-                Err(err) => {
-                    self.input_error = Some(err);
-                }
+        if self.inputs.is_empty() {
+            let (inputs, error) = open_inputs();
+            for dev in &inputs {
+                info!(path = %dev.path().display(), "opened G512 evdev node");
             }
+            self.inputs = inputs;
+            self.input_error = error;
         }
         let mut presses = 0u32;
-        if let Some(input) = self.input.as_mut() {
+        let mut failed = Vec::new();
+        for input in &mut self.inputs {
             match input.poll_presses() {
                 Ok(found) => {
-                    presses = found.len() as u32;
-                    for addr in found {
+                    presses += found.presses.len() as u32;
+                    for addr in found.presses {
                         self.renderer.press(addr, now_ms);
                     }
                 }
                 Err(err) => {
                     warn!(error = %err, path = %input.path().display(), "G512 evdev read failed");
-                    self.input = None;
+                    failed.push(input.path().display().to_string());
                     self.input_error = Some(err.to_string());
                 }
             }
+        }
+        if !failed.is_empty() {
+            self.inputs
+                .retain(|input| !failed.iter().any(|path| input.path() == Path::new(path)));
         }
         self.presses += u64::from(presses);
         self.renderer.prune(now_ms);
@@ -371,17 +383,31 @@ impl Session {
     }
 }
 
-fn open_input() -> Result<Option<EvdevKeyboard>, String> {
-    match find_keyboard_event() {
-        Ok(Some(node)) => match EvdevKeyboard::open(&node.path) {
-            Ok(dev) => Ok(Some(dev)),
-            Err(err) => Err(format!(
-                "cannot read G512 input node {} (install udev uaccess rule): {err}",
-                node.path.display()
-            )),
-        },
-        Ok(None) => Ok(None),
-        Err(err) => Err(err.to_string()),
+fn open_inputs() -> (Vec<EvdevKeyboard>, Option<String>) {
+    match find_keyboard_events() {
+        Ok(nodes) if nodes.is_empty() => (Vec::new(), Some("G512 evdev node not found".into())),
+        Ok(nodes) => {
+            let mut opened = Vec::new();
+            let mut errors = Vec::new();
+            for node in nodes {
+                match EvdevKeyboard::open(&node.path) {
+                    Ok(dev) => opened.push(dev),
+                    Err(err) => errors.push(format!(
+                        "cannot read G512 input node {} (install udev uaccess rule): {err}",
+                        node.path.display()
+                    )),
+                }
+            }
+            let error = if opened.is_empty() {
+                Some(errors.join("; "))
+            } else if errors.is_empty() {
+                None
+            } else {
+                Some(errors.join("; "))
+            };
+            (opened, error)
+        }
+        Err(err) => (Vec::new(), Some(err.to_string())),
     }
 }
 

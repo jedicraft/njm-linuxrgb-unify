@@ -219,6 +219,20 @@ async fn run_keyboard_test(socket: PathBuf, seconds: u64) -> anyhow::Result<()> 
                 .and_then(|v| v.as_str())
                 .unwrap_or("none"),
         );
+        if let Some(nodes) = last.get("evdev_nodes").and_then(|v| v.as_array()) {
+            for node in nodes {
+                println!(
+                    "  evdev {} raw_events={}",
+                    node.get("path").and_then(|v| v.as_str()).unwrap_or("none"),
+                    node.get("raw_events").and_then(|v| v.as_u64()).unwrap_or(0),
+                );
+            }
+        } else {
+            println!(
+                "  raw_events={}",
+                last.get("raw_events").and_then(|v| v.as_u64()).unwrap_or(0)
+            );
+        }
     }
 
     println!("keyboard-test summary:");
