@@ -619,6 +619,26 @@ impl DaemonRuntime {
         let status = self.status_from_cache();
         let profiles = self.store.list().unwrap_or_default();
         let (keyboard, keyboard_layout) = self.live_keyboard();
+        let mut generations = self.generations.clone();
+        for device in &devices {
+            if generations.contains_key(device.id.as_str()) {
+                continue;
+            }
+            if let Some(live) = &self.live {
+                if let Some(setting) = live.devices.values().find(|setting| {
+                    setting.backend == device.backend
+                        && (setting.id == device.id.as_str()
+                            || setting
+                                .name
+                                .as_deref()
+                                .is_some_and(|name| name.eq_ignore_ascii_case(&device.name)))
+                }) {
+                    if let Some(generation) = self.generations.get(&setting.id).copied() {
+                        generations.insert(device.id.to_string(), generation);
+                    }
+                }
+            }
+        }
         UiState {
             status,
             devices,
@@ -627,7 +647,7 @@ impl DaemonRuntime {
             lighting_on: self.lighting_on,
             keyboard,
             keyboard_layout,
-            generations: self.generations.clone(),
+            generations,
         }
     }
 
@@ -638,7 +658,7 @@ impl DaemonRuntime {
         live.devices
             .values()
             .find(|setting| setting.backend == BackendKind::G512)
-            .map(|setting| (setting.effect.clone(), setting.keyboard.clone()))
+            .map(|setting| (Some(setting.fallback_effect()), setting.keyboard.clone()))
             .unwrap_or((None, rgb_core::KeyboardLayout::default()))
     }
 

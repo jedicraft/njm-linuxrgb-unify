@@ -222,33 +222,35 @@ impl MasterApp {
                 "{} · {} LEDs",
                 view.device.backend, view.device.led_count
             ));
-            ui.horizontal(|ui| {
-                ui.label("Mode");
-                let mut mode = view.mode.clone();
-                egui::ComboBox::from_id_salt("mode")
-                    .selected_text(&mode)
-                    .show_ui(ui, |ui| {
-                        for candidate in &view.device.modes {
-                            ui.selectable_value(&mut mode, candidate.clone(), candidate);
-                        }
-                    });
-                if mode != view.mode {
-                    let color = view.color.to_hex();
-                    self.worker.preview(
-                        format!("effect:{}", view.device.id),
-                        DaemonRequest::SetEffect {
-                            device: view.device.id.to_string(),
-                            zone: None,
-                            mode: mode.clone(),
-                            color: Some(color),
-                            preview: true,
-                            generation: 0,
-                        },
-                    );
-                    self.model
-                        .note_mode(view.device.id.as_str(), mode);
-                }
-            });
+            if view.device.backend != rgb_core::BackendKind::G512 {
+                ui.horizontal(|ui| {
+                    ui.label("Mode");
+                    let mut mode = view.mode.clone();
+                    egui::ComboBox::from_id_salt("mode")
+                        .selected_text(&mode)
+                        .show_ui(ui, |ui| {
+                            for candidate in &view.device.modes {
+                                ui.selectable_value(&mut mode, candidate.clone(), candidate);
+                            }
+                        });
+                    if mode != view.mode {
+                        let color = view.color.to_hex();
+                        let generation = self.model.next_generation(view.device.id.as_str());
+                        self.worker.preview(
+                            format!("effect:{}", view.device.id),
+                            DaemonRequest::SetEffect {
+                                device: view.device.id.to_string(),
+                                zone: None,
+                                mode: mode.clone(),
+                                color: Some(color),
+                                preview: true,
+                                generation,
+                            },
+                        );
+                        self.model.note_mode(view.device.id.as_str(), mode);
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 ui.label("Color");
                 let mut color = rgb_to_color32(view.color);
@@ -307,47 +309,58 @@ impl MasterApp {
         ui.horizontal_wrapped(|ui| {
             ui.label("Effect");
             for (id, label) in [
+                ("off", "Off"),
                 ("static", "Static"),
                 ("echo-press", "Echo press"),
                 ("ripple", "Ripple"),
+                ("breathing", "Breathing"),
+                ("cycle", "Cycle"),
             ] {
                 if ui
                     .selectable_label(self.model.keyboard_effect == id, label)
                     .clicked()
                 {
                     self.model.keyboard_effect = id.into();
+                    self.model.note_mode(view.device.id.as_str(), label.into());
                     self.preview_keyboard(view);
                 }
             }
         });
-        ui.horizontal(|ui| {
-            ui.label("Press color");
-            let mut press = rgb_to_color32(self.model.press_color);
-            if ui.color_edit_button_srgba(&mut press).changed() {
-                self.model.press_color = color32_to_rgb(press);
-                self.preview_keyboard(view);
-            }
-            let press_now = self.model.press_color;
-            if let Some(rgb) = hex_color_field(ui, &mut self.model, "press-color", press_now) {
-                self.model.press_color = rgb;
-                self.preview_keyboard(view);
-            }
-            ui.label("Fade / duration");
-            let mut fade = self.model.fade_ms as f32;
-            if ui
-                .add(egui::Slider::new(&mut fade, 150.0..=2500.0).suffix(" ms"))
-                .changed()
-            {
-                self.model.fade_ms = fade as u32;
-                self.preview_keyboard(view);
-            }
-            if ui
-                .checkbox(&mut self.model.random_color, "Random color")
-                .changed()
-            {
-                self.preview_keyboard(view);
-            }
-        });
+        let reactive = matches!(self.model.keyboard_effect.as_str(), "echo-press" | "ripple");
+        if reactive {
+            ui.horizontal(|ui| {
+                ui.label(if self.model.keyboard_effect == "ripple" {
+                    "Ripple color"
+                } else {
+                    "Press color"
+                });
+                let mut press = rgb_to_color32(self.model.press_color);
+                if ui.color_edit_button_srgba(&mut press).changed() {
+                    self.model.press_color = color32_to_rgb(press);
+                    self.preview_keyboard(view);
+                }
+                let press_now = self.model.press_color;
+                if let Some(rgb) = hex_color_field(ui, &mut self.model, "press-color", press_now) {
+                    self.model.press_color = rgb;
+                    self.preview_keyboard(view);
+                }
+                ui.label("Fade / duration");
+                let mut fade = self.model.fade_ms as f32;
+                if ui
+                    .add(egui::Slider::new(&mut fade, 150.0..=2500.0).suffix(" ms"))
+                    .changed()
+                {
+                    self.model.fade_ms = fade as u32;
+                    self.preview_keyboard(view);
+                }
+                if ui
+                    .checkbox(&mut self.model.random_color, "Random color")
+                    .changed()
+                {
+                    self.preview_keyboard(view);
+                }
+            });
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label("Groups");
             for name in [
@@ -397,7 +410,7 @@ impl MasterApp {
         });
         egui::ScrollArea::both().max_height(260.0).show(ui, |ui| {
             let origin = ui.cursor().min;
-            let unit = 28.0;
+            let unit = 32.0;
             let height = 7.2 * unit;
             let width = 23.0 * unit;
             ui.allocate_space(egui::vec2(width, height));
@@ -415,7 +428,8 @@ impl MasterApp {
                 );
                 let response = ui.put(
                     rect,
-                    egui::Button::new(key.label)
+                    egui::Button::new(egui::RichText::new(key.label).size(10.0))
+                        .wrap_mode(egui::TextWrapMode::Extend)
                         .fill(rgb_to_color32(fill))
                         .stroke(if selected {
                             egui::Stroke::new(2.0_f32, Color32::WHITE)
@@ -443,6 +457,12 @@ impl MasterApp {
         let fill = view.color;
         let colors = self.model.key_colors.clone();
         let effect = match self.model.keyboard_effect.as_str() {
+            "off" => rgb_core::Effect::Off,
+            "breathing" => rgb_core::Effect::Breathing {
+                color: fill,
+                period_ms: 2000,
+            },
+            "cycle" => rgb_core::Effect::Cycle { period_ms: 2000 },
             "echo-press" => rgb_core::Effect::EchoPress {
                 fade_ms: self.model.fade_ms,
                 press_color: self.model.press_color,
@@ -548,7 +568,8 @@ fn hex_color_field(ui: &mut egui::Ui, model: &mut UiModel, key: &str, current: R
     let mut text = draft.clone();
     let response = ui.add(
         egui::TextEdit::singleline(&mut text)
-            .desired_width(72.0)
+            .desired_width(78.0)
+            .hint_text("#RRGGBB")
             .id(ui.id().with(key)),
     );
     let mut applied = None;

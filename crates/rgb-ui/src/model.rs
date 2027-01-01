@@ -117,7 +117,19 @@ impl UiModel {
             )
             + 1;
         self.pending_generations.insert(device_id.to_string(), next);
+        self.seen_generations
+            .entry(device_id.to_string())
+            .and_modify(|seen| *seen = (*seen).max(next.saturating_sub(1)))
+            .or_insert(0);
         next
+    }
+
+    pub fn observe_generation(&mut self, device_id: &str, generation: u64) {
+        let seen = self.seen_generations.get(device_id).copied().unwrap_or(0);
+        if generation >= seen {
+            self.seen_generations
+                .insert(device_id.to_string(), generation);
+        }
     }
 
     pub fn note_keyboard_edit(&mut self, device_id: &str) -> u64 {
@@ -176,24 +188,26 @@ impl UiModel {
             self.brightness = state.brightness;
         }
         self.lighting_on = state.lighting_on;
+        for (id, generation) in &state.generations {
+            self.observe_generation(id, *generation);
+        }
         let keyboard_gen = state
             .devices
             .iter()
             .find(|device| device.backend == rgb_core::BackendKind::G512)
             .and_then(|device| state.generations.get(device.id.as_str()).copied())
             .unwrap_or(0);
-        let stale_keyboard = self.pending_keyboard && keyboard_gen < self.keyboard_generation;
+        let daemon_keyboard_effect = state.keyboard.as_ref().map(keyboard_effect_id);
+        let keyboard_acked = daemon_keyboard_effect.as_deref()
+            == Some(self.keyboard_effect.as_str())
+            && keyboard_gen >= self.keyboard_generation;
+        let stale_keyboard = self.pending_keyboard && !keyboard_acked;
         if !stale_keyboard {
-            if keyboard_gen >= self.keyboard_generation {
+            if keyboard_acked || !self.pending_keyboard {
                 self.pending_keyboard = false;
             }
             if let Some(effect) = &state.keyboard {
-                self.keyboard_effect = match effect {
-                    rgb_core::Effect::EchoPress { .. } => "echo-press".into(),
-                    rgb_core::Effect::Ripple { .. } => "ripple".into(),
-                    rgb_core::Effect::Direct { .. } => "static".into(),
-                    _ => "static".into(),
-                };
+                self.keyboard_effect = keyboard_effect_id(effect);
                 match effect {
                     rgb_core::Effect::EchoPress {
                         fade_ms,
@@ -339,6 +353,18 @@ impl UiModel {
 
     pub fn selected_device_mut(&mut self) -> Option<&mut DeviceView> {
         self.devices.get_mut(self.selected)
+    }
+}
+
+fn keyboard_effect_id(effect: &rgb_core::Effect) -> String {
+    match effect {
+        rgb_core::Effect::EchoPress { .. } => "echo-press".into(),
+        rgb_core::Effect::Ripple { .. } => "ripple".into(),
+        rgb_core::Effect::Direct { .. } | rgb_core::Effect::Static { .. } => "static".into(),
+        rgb_core::Effect::Off => "off".into(),
+        rgb_core::Effect::Breathing { .. } => "breathing".into(),
+        rgb_core::Effect::Cycle { .. } => "cycle".into(),
+        rgb_core::Effect::Mode { name, .. } => name.to_ascii_lowercase(),
     }
 }
 
@@ -502,5 +528,41 @@ mod tests {
         replay.generations.insert("hid:0416:7395:1-10.1".into(), 1);
         model.apply_state(replay);
         assert_eq!(model.devices[0].color, newer);
+    }
+
+    #[test]
+    fn echo_press_selection_survives_stale_static_poll() {
+        let mut model = UiModel::default();
+        let mut device = galahad(Some("Static"), Some(Rgb::DEFAULT_PURPLE));
+        device.backend = BackendKind::G512;
+        device.id = DeviceId::new("usb:046d:c33c");
+        device.modes = vec![
+            "Off".into(),
+            "Static".into(),
+            "EchoPress".into(),
+            "Ripple".into(),
+        ];
+        let mut first = state_with(device.clone());
+        first.generations.insert("usb:046d:c33c".into(), 4);
+        first.keyboard = Some(rgb_core::Effect::Static {
+            color: Rgb::DEFAULT_PURPLE,
+        });
+        model.apply_state(first);
+        assert_eq!(model.keyboard_effect, "static");
+
+        model.keyboard_effect = "echo-press".into();
+        let generation = model.note_keyboard_edit("usb:046d:c33c");
+        assert!(generation > 4);
+
+        let mut stale = state_with(device);
+        stale.generations.insert("usb:046d:c33c".into(), 4);
+        stale.keyboard = Some(rgb_core::Effect::Static {
+            color: Rgb::DEFAULT_PURPLE,
+        });
+        model.apply_state(stale);
+        assert_eq!(
+            model.keyboard_effect, "echo-press",
+            "stale Static poll must not undo the Echo press selection"
+        );
     }
 }

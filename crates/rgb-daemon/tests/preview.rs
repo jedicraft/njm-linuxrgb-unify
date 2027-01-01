@@ -160,26 +160,10 @@ fn first_mode_color(mode_bytes: &[u8]) -> Option<Rgb> {
     Some(Rgb::from_openrgb_u32(value))
 }
 
-fn start_daemon(dir: &Path, socket: &Path, port: u16) -> DaemonGuard {
+fn start_daemon_with_profile(dir: &Path, socket: &Path, port: u16, profile: &str) -> DaemonGuard {
     let profiles = dir.join("profiles");
     std::fs::create_dir_all(&profiles).unwrap();
-    std::fs::write(
-        profiles.join("default.toml"),
-        r#"
-name = "default"
-[devices.board]
-id = "openrgb:ASUS ROG MAXIMUS Z790 DARK HERO:BOARD"
-name = "ASUS ROG MAXIMUS Z790 DARK HERO"
-backend = "open-rgb"
-[devices.board.match_by]
-name = "MAXIMUS Z790"
-serial = "BOARD"
-[devices.board.effect]
-type = "static"
-color = { r = 90, g = 35, b = 120 }
-"#,
-    )
-    .unwrap();
+    std::fs::write(profiles.join("default.toml"), profile).unwrap();
     let config = dir.join("config.toml");
     std::fs::write(
         &config,
@@ -206,6 +190,27 @@ color = { r = 90, g = 35, b = 120 }
         .unwrap();
     wait_for_socket(socket);
     DaemonGuard { child }
+}
+
+fn start_daemon(dir: &Path, socket: &Path, port: u16) -> DaemonGuard {
+    start_daemon_with_profile(
+        dir,
+        socket,
+        port,
+        r#"
+name = "default"
+[devices.board]
+id = "openrgb:ASUS ROG MAXIMUS Z790 DARK HERO:BOARD"
+name = "ASUS ROG MAXIMUS Z790 DARK HERO"
+backend = "open-rgb"
+[devices.board.match_by]
+name = "MAXIMUS Z790"
+serial = "BOARD"
+[devices.board.effect]
+type = "static"
+color = { r = 90, g = 35, b = 120 }
+"#,
+    )
 }
 
 fn wait_for_socket(socket: &Path) {
@@ -336,6 +341,76 @@ fn stale_preview_and_settle_do_not_restore_the_previous_color() {
     assert!(
         settled.contains("#00FF00") || settled.contains("\"g\":255"),
         "settled state must keep the newer color, got {settled}"
+    );
+}
+
+#[test]
+fn set_keyboard_echo_press_becomes_the_live_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("rgb-master.sock");
+    let (port, _state) = spawn_delayed_mock(Duration::from_millis(2));
+    let _daemon = start_daemon_with_profile(
+        dir.path(),
+        &socket,
+        port,
+        r#"
+name = "default"
+[devices.g512]
+id = "usb:046d:c33c"
+name = "Logitech G512 RGB"
+backend = "g512"
+[devices.g512.effect]
+type = "static"
+color = { r = 90, g = 35, b = 120 }
+"#,
+    );
+    thread::sleep(Duration::from_millis(400));
+    let apply = request(
+        &socket,
+        r#"{"method":"apply","params":{"profile":"default"}}"#,
+    );
+    assert!(apply.contains("\"status\":\"ok\""), "{apply}");
+
+    // Generation-0 writes, like the old Mode dropdown, advance the daemon clock.
+    for _ in 0..3 {
+        let bump = request(
+            &socket,
+            r##"{"method":"set-effect","params":{"device":"usb:046d:c33c","mode":"Static","color":"#5A2378","preview":true,"generation":0}}"##,
+        );
+        assert!(bump.contains("\"status\":\"ok\""), "{bump}");
+    }
+
+    let stale = request(
+        &socket,
+        r##"{"method":"set-keyboard","params":{"device":"usb:046d:c33c","preview":true,"generation":1,"effect":{"type":"echo-press","fade_ms":700,"press_color":{"r":255,"g":255,"b":0},"random_color":false,"fill":{"r":90,"g":35,"b":120}}}}"##,
+    );
+    assert!(stale.contains("\"status\":\"ok\""), "{stale}");
+    let after_stale = request(&socket, r#"{"method":"state"}"#);
+    assert!(
+        !after_stale.contains("echo-press"),
+        "stale keyboard generation must not be required for the regression, but a generation of 1 after newer writes should be ignored: {after_stale}"
+    );
+
+    let state = request(&socket, r#"{"method":"state"}"#);
+    let generation = state
+        .split("\"usb:046d:c33c\":")
+        .nth(1)
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(1);
+    let next = generation + 1;
+    let set = request(
+        &socket,
+        &format!(
+            r##"{{"method":"set-keyboard","params":{{"device":"usb:046d:c33c","preview":true,"generation":{next},"effect":{{"type":"echo-press","fade_ms":700,"press_color":{{"r":255,"g":255,"b":0}},"random_color":false,"fill":{{"r":90,"g":35,"b":120}}}}}}}}"##
+        ),
+    );
+    assert!(set.contains("\"status\":\"ok\""), "{set}");
+    thread::sleep(Duration::from_millis(250));
+    let live = request(&socket, r#"{"method":"state"}"#);
+    assert!(
+        live.contains("echo-press"),
+        "daemon must report Echo press as the live keyboard effect, got {live}"
     );
 }
 

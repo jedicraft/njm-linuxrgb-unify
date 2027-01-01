@@ -49,7 +49,7 @@ pub const KEYS: &[KeyDef] = &[
     ),
     key!(
         "backlight",
-        "BL",
+        "L",
         None,
         None,
         KeyGroup::Indicators,
@@ -60,7 +60,7 @@ pub const KEYS: &[KeyDef] = &[
     ),
     key!(
         "game",
-        "GM",
+        "G",
         None,
         None,
         KeyGroup::Indicators,
@@ -71,7 +71,7 @@ pub const KEYS: &[KeyDef] = &[
     ),
     key!(
         "caps",
-        "CAP",
+        "C",
         None,
         None,
         KeyGroup::Indicators,
@@ -82,7 +82,7 @@ pub const KEYS: &[KeyDef] = &[
     ),
     key!(
         "scroll",
-        "SCR",
+        "S",
         None,
         None,
         KeyGroup::Indicators,
@@ -93,7 +93,7 @@ pub const KEYS: &[KeyDef] = &[
     ),
     key!(
         "num",
-        "NUM",
+        "N",
         None,
         None,
         KeyGroup::Indicators,
@@ -104,7 +104,7 @@ pub const KEYS: &[KeyDef] = &[
     ),
     key!(
         "prev",
-        "|<<",
+        "«",
         Some(0xb6),
         Some(165),
         KeyGroup::Multimedia,
@@ -115,7 +115,7 @@ pub const KEYS: &[KeyDef] = &[
     ),
     key!(
         "play",
-        ">||",
+        "▶",
         Some(0xcd),
         Some(164),
         KeyGroup::Multimedia,
@@ -126,7 +126,7 @@ pub const KEYS: &[KeyDef] = &[
     ),
     key!(
         "next",
-        ">>|",
+        "»",
         Some(0xb5),
         Some(163),
         KeyGroup::Multimedia,
@@ -137,7 +137,7 @@ pub const KEYS: &[KeyDef] = &[
     ),
     key!(
         "mute",
-        "MUT",
+        "M",
         Some(0xe2),
         Some(113),
         KeyGroup::Multimedia,
@@ -148,7 +148,7 @@ pub const KEYS: &[KeyDef] = &[
     ),
     key!(
         "stop",
-        "STP",
+        "■",
         Some(0xb7),
         Some(166),
         KeyGroup::Multimedia,
@@ -269,7 +269,7 @@ pub const KEYS: &[KeyDef] = &[
     ),
     key!(
         "f10",
-        "F10",
+        "10",
         Some(0x43),
         Some(68),
         KeyGroup::Keys,
@@ -280,7 +280,7 @@ pub const KEYS: &[KeyDef] = &[
     ),
     key!(
         "f11",
-        "F11",
+        "11",
         Some(0x44),
         Some(87),
         KeyGroup::Keys,
@@ -291,7 +291,7 @@ pub const KEYS: &[KeyDef] = &[
     ),
     key!(
         "f12",
-        "F12",
+        "12",
         Some(0x45),
         Some(88),
         KeyGroup::Keys,
