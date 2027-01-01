@@ -1,27 +1,21 @@
-use crate::tray::TrayFlags;
 use eframe::egui::{self, Color32, RichText};
 use rgb_core::color::Rgb;
 use rgb_core::ipc::DaemonRequest;
 use rgb_ui::{Client, UiModel, UiWorker};
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Duration;
 
 pub struct MasterApp {
     worker: UiWorker,
     model: UiModel,
-    flags: Arc<TrayFlags>,
-    show_window: bool,
     screenshot_window: Option<std::path::PathBuf>,
     screenshot_menu: Option<std::path::PathBuf>,
     frames: u32,
+    visible_frames: u32,
 }
 
 impl MasterApp {
     pub fn new(
         client: Client,
-        flags: Arc<TrayFlags>,
-        show_window: bool,
         screenshot_window: Option<std::path::PathBuf>,
         screenshot_menu: Option<std::path::PathBuf>,
     ) -> Self {
@@ -30,11 +24,10 @@ impl MasterApp {
         Self {
             worker: UiWorker::spawn(client),
             model,
-            flags,
-            show_window,
             screenshot_window,
             screenshot_menu,
             frames: 0,
+            visible_frames: 0,
         }
     }
 }
@@ -42,12 +35,8 @@ impl MasterApp {
 impl eframe::App for MasterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frames = self.frames.saturating_add(1);
-        if self.flags.quit.load(Ordering::SeqCst) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        if self.flags.open_window.swap(false, Ordering::SeqCst) {
-            self.show_window = true;
+        if ctx.input(|i| i.viewport().close_requested()) {
+            tracing::info!("control window close");
         }
         let snapshot = self.worker.snapshot();
         if let Some(state) = snapshot.state {
@@ -61,11 +50,15 @@ impl eframe::App for MasterApp {
         if self.screenshot_menu.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             self.draw_menu_preview(ctx);
-        } else if !self.show_window && self.screenshot_window.is_none() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         } else {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             self.draw_window(ctx);
+            self.visible_frames = self.visible_frames.saturating_add(1);
+            // wgpu can present a black first frame until the compositor maps
+            // the newly created window.
+            if self.visible_frames <= 8 {
+                ctx.request_repaint();
+            }
         }
 
         if self.frames > 8 {
@@ -89,9 +82,7 @@ impl eframe::App for MasterApp {
         }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.flags.quit.store(true, Ordering::SeqCst);
-    }
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {}
 }
 
 impl MasterApp {
@@ -300,7 +291,7 @@ impl MasterApp {
                 self.draw_keyboard(ui, &view);
             }
             ui.separator();
-            ui.small("Live preview is applied immediately. Save profile writes TOML under the daemon profile directory.");
+            ui.small("Live changes apply immediately and persist to the active profile. Save profile writes a new named TOML.");
         });
     }
 

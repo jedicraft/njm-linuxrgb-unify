@@ -13,7 +13,7 @@ for arg in "$@"; do
     --hooks) HOOKS_ONLY=1 ;;
     -h|--help)
       echo "Usage: $0 [--hooks] [--cutover]"
-      echo "  (no args)  install user daemon, tray autostart, and launcher"
+      echo "  (no args)  install user daemon, tray service, and launcher"
       echo "  --hooks    install udev rule and resume hook (root)"
       echo "  --cutover  disable existing OpenRGB autostart and g810-led after printing the changes"
       exit 0
@@ -293,11 +293,13 @@ install_user() {
       -e "s|@PROFILE_DIR@|$PROFILE_DIR|g" \
       -e "s|@SOCKET@|$SOCKET|g" \
       "$ROOT/deploy/rgb-master.user.service" > "$USER_UNIT_DIR/rgb-master.service"
+  sed -e "s|@BINDIR@|$BINDIR|g" \
+      "$ROOT/deploy/rgb-master-tray.user.service" > "$USER_UNIT_DIR/rgb-master-tray.service"
 
   sed -e "s|@BINDIR@|$BINDIR|g" \
       "$ROOT/deploy/rgb-master-ui.desktop" > "$DATA_HOME/applications/rgb-master.desktop"
-  sed -e "s|@BINDIR@|$BINDIR|g" \
-      "$ROOT/deploy/rgb-master-ui-autostart.desktop" > "$CONFIG_HOME/autostart/rgb-master-ui.desktop"
+  # Migrate away from XDG autostart. The tray now follows the lighting service.
+  rm -f "$CONFIG_HOME/autostart/rgb-master-ui.desktop"
 
   install_icons "$DATA_HOME"
   warn_if_shadowed "$BINDIR"
@@ -305,6 +307,7 @@ install_user() {
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload || true
     systemctl --user enable --now rgb-master.service || true
+    systemctl --user enable --now rgb-master-tray.service || true
   fi
   if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$DATA_HOME/applications" >/dev/null 2>&1 || true
@@ -314,7 +317,7 @@ install_user() {
   echo "Installed rgb-master for this user."
   echo "Daemon socket: $RUNTIME/rgb-master.sock"
   echo "Profiles: $PROFILE_DIR"
-  echo "Tray autostart: $CONFIG_HOME/autostart/rgb-master-ui.desktop"
+  echo "Tray service: rgb-master-tray.service"
   echo "OpenRGB autostart and g810-led were left unchanged."
   echo "To install udev and resume hooks: sudo $ROOT/deploy/install.sh --hooks"
   echo "To disable the old OpenRGB/g810-led startup later: $0 --cutover"

@@ -3,7 +3,9 @@ use rgb_daemon::config::DaemonConfig;
 use rgb_daemon::ipc_server;
 use rgb_daemon::openrgb_discover::{resolve_openrgb, ResolveContext};
 use rgb_daemon::openrgb_launch::{
-    gui_without_sdk_reason, launch_openrgb, openrgb_listening, wait_for_openrgb,
+    foreign_openrgb_servers, gui_without_sdk_reason_excluding, launch_openrgb, openrgb_listening,
+    should_restart_managed_launch, stop_managed_openrgb, wait_for_openrgb_backoff_until,
+    wait_for_openrgb_launch_slot, ManagedOpenRgb,
 };
 use rgb_daemon::runtime::{load_startup_profile, preview_loop, watch_backends, DaemonRuntime};
 use std::path::PathBuf;
@@ -55,38 +57,64 @@ async fn main() -> anyhow::Result<()> {
     let serve_runtime = runtime.clone();
     let serve = ipc_server::serve(&socket, serve_runtime);
 
-    let mut openrgb_child = None;
-    if config.manage_openrgb && !openrgb_listening(&config.openrgb_host, config.openrgb_port) {
-        if let Some(reason) = gui_without_sdk_reason(&config.openrgb_host, config.openrgb_port) {
-            warn!("{reason}");
-        } else {
-            let resolve_ctx = ResolveContext::from_process(
-                config.openrgb_bin.clone(),
-                config.openrgb_appimage.clone(),
-            );
-            match resolve_openrgb(&resolve_ctx)
-                .and_then(|path| launch_openrgb(&path, config.openrgb_port))
-            {
-                Ok(child) => {
-                    openrgb_child = Some(child);
-                    let host = config.openrgb_host.clone();
-                    let port = config.openrgb_port;
-                    tokio::task::spawn_blocking(move || {
-                        wait_for_openrgb(&host, port, Duration::from_secs(20));
-                    });
-                }
-                Err(err) => {
-                    warn!(error = %err, "could not launch OpenRGB; SDK will stay unavailable until a server appears")
-                }
-            }
-        }
+    let openrgb_managed = Arc::new(Mutex::new(None::<ManagedOpenRgb>));
+    let openrgb_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if config.manage_openrgb {
+        let host = config.openrgb_host.clone();
+        let port = config.openrgb_port;
+        let resolve_ctx = ResolveContext::from_process(
+            config.openrgb_bin.clone(),
+            config.openrgb_appimage.clone(),
+        );
+        let slot = openrgb_managed.clone();
+        let stop = openrgb_stop.clone();
+        tokio::spawn(async move {
+            supervise_openrgb(host, port, resolve_ctx, slot, stop).await;
+        });
     }
 
     if !args.no_apply {
         let apply_runtime = runtime.clone();
+        let host = config.openrgb_host.clone();
+        let port = config.openrgb_port;
+        let retry_secs = config.startup_retry_secs;
+        let manage_openrgb = config.manage_openrgb;
+        let stop = openrgb_stop.clone();
         tokio::spawn(async move {
             // Give backends a brief chance to appear, but never block the socket.
             tokio::time::sleep(Duration::from_millis(200)).await;
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let listening = {
+                let host = host.clone();
+                tokio::task::spawn_blocking(move || openrgb_listening(&host, port))
+                    .await
+                    .unwrap_or(false)
+            };
+            if !listening && manage_openrgb && retry_secs > 0 {
+                info!(
+                    host = %host,
+                    port,
+                    retry_secs,
+                    "waiting for OpenRGB SDK before first apply"
+                );
+                let wait_host = host.clone();
+                let wait_stop = stop.clone();
+                let ready = tokio::task::spawn_blocking(move || {
+                    wait_for_openrgb_backoff_until(
+                        &wait_host,
+                        port,
+                        Duration::from_secs(retry_secs),
+                        &wait_stop,
+                    )
+                })
+                .await
+                .unwrap_or(false);
+                if ready {
+                    info!(host = %host, port, "OpenRGB SDK is ready");
+                }
+            }
             let mut rt = apply_runtime.lock().await;
             load_startup_profile(&mut rt);
         });
@@ -96,6 +124,7 @@ async fn main() -> anyhow::Result<()> {
 
     let watch = watch_backends(runtime.clone());
     let preview = preview_loop(runtime.clone());
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         result = serve => result?,
         _ = watch => {}
@@ -103,11 +132,137 @@ async fn main() -> anyhow::Result<()> {
         _ = tokio::signal::ctrl_c() => {
             info!("shutting down rgb-masterd");
         }
+        _ = sigterm.recv() => {
+            info!("shutting down rgb-masterd");
+        }
+    }
+    openrgb_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    {
+        let mut rt = runtime.lock().await;
+        if let Err(err) = rt.persist_live_now() {
+            warn!(error = %err, "failed to persist live state on shutdown");
+        }
+        rt.close_openrgb_client();
     }
 
-    if let Some(mut child) = openrgb_child {
-        let _ = child.kill();
+    if let Some(mut managed) = openrgb_managed.lock().await.take() {
+        let stop_task = tokio::task::spawn_blocking(move || {
+            stop_managed_openrgb(&mut managed);
+        });
+        let _ = stop_task.await;
     }
     let _ = std::fs::remove_file(&config.socket_path);
     Ok(())
+}
+
+async fn supervise_openrgb(
+    host: String,
+    port: u16,
+    resolve_ctx: ResolveContext,
+    slot: Arc<Mutex<Option<ManagedOpenRgb>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let mut delay = Duration::from_millis(200);
+    loop {
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let listening = {
+            let host = host.clone();
+            tokio::task::spawn_blocking(move || openrgb_listening(&host, port))
+                .await
+                .unwrap_or(false)
+        };
+        if listening {
+            // Port is up. Do not open a bare TCP connection; the SDK client
+            // owns the live session after the first handshake.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+
+        {
+            let mut guard = slot.lock().await;
+            if let Some(managed) = guard.as_mut() {
+                managed.log_exit_status();
+                let alive = managed.launch_set_alive();
+                let restart =
+                    should_restart_managed_launch(alive, managed.ready_grace_elapsed(), false);
+                if alive || !restart {
+                    drop(guard);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+                if managed.exited_with_bind_error() {
+                    warn!("managed OpenRGB exited because the SDK port was still bound; waiting to relaunch");
+                } else {
+                    warn!("managed OpenRGB launch set exited; relaunching once the port is free");
+                }
+                stop_managed_openrgb(managed);
+                *guard = None;
+            }
+        }
+
+        let managed_snapshot = slot.lock().await;
+        let managed_ref = managed_snapshot.as_ref();
+        if let Some(reason) = gui_without_sdk_reason_excluding(&host, port, managed_ref) {
+            drop(managed_snapshot);
+            warn!("{reason}");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        if !foreign_openrgb_servers(managed_ref).is_empty() {
+            drop(managed_snapshot);
+            info!("OpenRGB server already present; not launching a second server");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        drop(managed_snapshot);
+
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let binary = match resolve_openrgb(&resolve_ctx) {
+            Ok(path) => path,
+            Err(err) => {
+                warn!(error = %err, "could not launch OpenRGB; will retry");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(2));
+                continue;
+            }
+        };
+        let wait_binary = binary.clone();
+        let wait_stop = stop.clone();
+        let slot_free = tokio::task::spawn_blocking(move || {
+            wait_for_openrgb_launch_slot(
+                port,
+                &wait_binary,
+                rgb_daemon::openrgb_launch::OPENRGB_PORT_WAIT,
+                &wait_stop,
+            )
+        })
+        .await
+        .unwrap_or(false);
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if !slot_free {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(2));
+            continue;
+        }
+        match launch_openrgb(&binary, port) {
+            Ok(managed) => {
+                info!(pid = managed.pgid, "managed OpenRGB launch started");
+                *slot.lock().await = Some(managed);
+                delay = Duration::from_millis(200);
+            }
+            Err(err) => {
+                warn!(error = %err, "could not launch OpenRGB; will retry");
+            }
+        }
+
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(2));
+    }
 }

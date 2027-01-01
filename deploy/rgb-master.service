@@ -8,6 +8,8 @@ Type=simple
 ExecStart=/usr/local/bin/rgb-masterd --config /etc/rgb-master/config.toml
 Restart=on-failure
 RestartSec=2
+# OpenRGB is given 12 s to exit on SIGTERM, then SIGKILL. Leave room for that.
+TimeoutStopSec=25
 RuntimeDirectory=rgb-master
 RuntimeDirectoryMode=0755
 # Hardware nodes used here are reachable without root when udev/uaccess grants

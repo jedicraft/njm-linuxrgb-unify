@@ -2,20 +2,23 @@ use crate::icon::argb_icon;
 use ksni::menu::{MenuItem, StandardItem, SubMenu};
 use ksni::TrayMethods;
 use rgb_ui::Client;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub struct TrayFlags {
     pub open_window: AtomicBool,
-    pub quit: AtomicBool,
 }
 
 impl TrayFlags {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             open_window: AtomicBool::new(false),
-            quit: AtomicBool::new(false),
         })
+    }
+
+    pub fn request_open(&self) {
+        self.open_window.store(true, Ordering::SeqCst);
     }
 }
 
@@ -25,6 +28,13 @@ pub struct MasterTray {
     pub profiles: Vec<String>,
     pub brightness: u8,
     pub lighting_on: bool,
+    pub daemon_up: bool,
+}
+
+pub fn stop_lighting_service() {
+    let _ = Command::new("systemctl")
+        .args(["--user", "stop", "rgb-master.service"])
+        .status();
 }
 
 impl ksni::Tray for MasterTray {
@@ -33,7 +43,11 @@ impl ksni::Tray for MasterTray {
     }
 
     fn title(&self) -> String {
-        "rgb-master".into()
+        if self.daemon_up {
+            "rgb-master".into()
+        } else {
+            "rgb-master (lighting service unreachable)".into()
+        }
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
@@ -41,11 +55,22 @@ impl ksni::Tray for MasterTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.flags.open_window.store(true, Ordering::SeqCst);
+        self.flags.request_open();
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let mut items: Vec<MenuItem<Self>> = Vec::new();
+        if !self.daemon_up {
+            items.push(
+                StandardItem {
+                    label: "Lighting service unreachable".into(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(MenuItem::Separator);
+        }
         let profile_items = if self.profiles.is_empty() {
             vec![StandardItem {
                 label: "(no profiles)".into(),
@@ -63,6 +88,7 @@ impl ksni::Tray for MasterTray {
                         activate: Box::new(move |this: &mut Self| {
                             let _ = this.client.apply(&profile);
                         }),
+                        enabled: self.daemon_up,
                         ..Default::default()
                     }
                     .into()
@@ -73,6 +99,7 @@ impl ksni::Tray for MasterTray {
             SubMenu {
                 label: "Profiles".into(),
                 submenu: profile_items,
+                enabled: self.daemon_up,
                 ..Default::default()
             }
             .into(),
@@ -84,6 +111,7 @@ impl ksni::Tray for MasterTray {
                 } else {
                     "All on".into()
                 },
+                enabled: self.daemon_up,
                 activate: Box::new(|this: &mut Self| {
                     if this.lighting_on {
                         let _ = this.client.all_off();
@@ -100,6 +128,7 @@ impl ksni::Tray for MasterTray {
         items.push(
             SubMenu {
                 label: format!("Brightness ({}%)", self.brightness),
+                enabled: self.daemon_up,
                 submenu: [25u8, 50, 75, 100]
                     .into_iter()
                     .map(|percent| {
@@ -123,7 +152,7 @@ impl ksni::Tray for MasterTray {
             StandardItem {
                 label: "Open window".into(),
                 activate: Box::new(|this: &mut Self| {
-                    this.flags.open_window.store(true, Ordering::SeqCst);
+                    this.flags.request_open();
                 }),
                 ..Default::default()
             }
@@ -131,9 +160,9 @@ impl ksni::Tray for MasterTray {
         );
         items.push(
             StandardItem {
-                label: "Quit UI".into(),
-                activate: Box::new(|this: &mut Self| {
-                    this.flags.quit.store(true, Ordering::SeqCst);
+                label: "Stop lighting service".into(),
+                activate: Box::new(|_this: &mut Self| {
+                    stop_lighting_service();
                 }),
                 ..Default::default()
             }
@@ -143,11 +172,9 @@ impl ksni::Tray for MasterTray {
     }
 }
 
-pub fn spawn_tray(
-    client: Client,
-    flags: Arc<TrayFlags>,
-    snapshot: Arc<Mutex<(Vec<String>, u8, bool)>>,
-) {
+pub type TraySnapshot = (Vec<String>, u8, bool, bool);
+
+pub fn spawn_tray(client: Client, flags: Arc<TrayFlags>, snapshot: Arc<Mutex<TraySnapshot>>) {
     std::thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -160,13 +187,14 @@ pub fn spawn_tray(
             }
         };
         runtime.block_on(async move {
-            let (profiles, brightness, lighting_on) = snapshot.lock().unwrap().clone();
+            let (profiles, brightness, lighting_on, daemon_up) = snapshot.lock().unwrap().clone();
             let tray = MasterTray {
                 client: client.clone(),
                 flags: flags.clone(),
                 profiles,
                 brightness,
                 lighting_on,
+                daemon_up,
             };
             let handle = match tray.spawn().await {
                 Ok(handle) => handle,
@@ -176,26 +204,37 @@ pub fn spawn_tray(
                 }
             };
             loop {
-                if flags.quit.load(Ordering::SeqCst) {
-                    let _ = handle.shutdown().await;
-                    break;
-                }
-                if let Ok(state) = client.state() {
-                    {
-                        let mut slot = snapshot.lock().unwrap();
-                        *slot = (
-                            state.profiles.clone(),
-                            state.brightness,
-                            state.lighting_on,
-                        );
+                match client.state() {
+                    Ok(state) => {
+                        {
+                            let mut slot = snapshot.lock().unwrap();
+                            *slot = (
+                                state.profiles.clone(),
+                                state.brightness,
+                                state.lighting_on,
+                                true,
+                            );
+                        }
+                        handle
+                            .update(|tray: &mut MasterTray| {
+                                tray.profiles = state.profiles;
+                                tray.brightness = state.brightness;
+                                tray.lighting_on = state.lighting_on;
+                                tray.daemon_up = true;
+                            })
+                            .await;
                     }
-                    handle
-                        .update(|tray: &mut MasterTray| {
-                            tray.profiles = state.profiles;
-                            tray.brightness = state.brightness;
-                            tray.lighting_on = state.lighting_on;
-                        })
-                        .await;
+                    Err(_) => {
+                        {
+                            let mut slot = snapshot.lock().unwrap();
+                            slot.3 = false;
+                        }
+                        handle
+                            .update(|tray: &mut MasterTray| {
+                                tray.daemon_up = false;
+                            })
+                            .await;
+                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }

@@ -76,7 +76,10 @@ impl Engine {
         }
         for device in &mut devices {
             if device.modes.is_empty() {
-                if let Some(backend) = self.backends.iter_mut().find(|b| b.kind() == device.backend)
+                if let Some(backend) = self
+                    .backends
+                    .iter_mut()
+                    .find(|b| b.kind() == device.backend)
                 {
                     device.modes = backend.device_modes(device);
                 }
@@ -280,12 +283,20 @@ impl Engine {
         self.backend_availability(kind).available
     }
 
+    pub fn disconnect_backend(&mut self, kind: BackendKind) {
+        if let Some(backend) = self.backends.iter_mut().find(|b| b.kind() == kind) {
+            backend.disconnect();
+        }
+    }
+
     pub fn backend_availability(&mut self, kind: BackendKind) -> BackendAvailability {
         self.backends
             .iter_mut()
             .find(|b| b.kind() == kind)
             .map(|b| b.availability())
-            .unwrap_or_else(|| BackendAvailability::down(format!("backend {kind} is not registered")))
+            .unwrap_or_else(|| {
+                BackendAvailability::down(format!("backend {kind} is not registered"))
+            })
     }
 
     /// Apply only the profile devices owned by `kind`. Used when a backend

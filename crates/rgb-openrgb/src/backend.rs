@@ -31,6 +31,7 @@ pub struct OpenRgbBackend {
     exclude_names: Vec<String>,
     client: Option<OpenRgbClient>,
     cache: Vec<OpenRgbController>,
+    closed: bool,
 }
 
 impl OpenRgbBackend {
@@ -42,6 +43,7 @@ impl OpenRgbBackend {
             exclude_names: vec!["g512".into(), "g513".into(), "galahad".into()],
             client: None,
             cache: Vec::new(),
+            closed: false,
         }
     }
 
@@ -50,6 +52,9 @@ impl OpenRgbBackend {
     }
 
     fn connect(&mut self) -> Result<&mut OpenRgbClient> {
+        if self.closed {
+            return Err(CoreError::msg("OpenRGB SDK client is closed"));
+        }
         if self.client.is_none() {
             let addr = format!("{}:{}", self.host, self.port);
             let client = OpenRgbClient::connect(&addr).map_err(map_err)?;
@@ -134,7 +139,16 @@ impl LightingBackend for OpenRgbBackend {
         apply_to_controller(self, &controller, setting)
     }
 
+    fn disconnect(&mut self) {
+        // Close our side first so this client, not the server, owns TIME_WAIT.
+        self.client = None;
+        self.closed = true;
+    }
+
     fn availability(&mut self) -> BackendAvailability {
+        if self.closed {
+            return BackendAvailability::down("OpenRGB SDK client is closed");
+        }
         if self.client.is_some() {
             return BackendAvailability::up();
         }
