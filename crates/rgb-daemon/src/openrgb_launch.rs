@@ -17,6 +17,38 @@ pub const OPENRGB_READY_GRACE: Duration = Duration::from_secs(90);
 /// OpenRGB needs longer than a few seconds to release HID devices and the SDK port.
 pub const OPENRGB_STOP_GRACE: Duration = Duration::from_secs(12);
 
+/// TIME_WAIT on local port 6742 can block OpenRGB's bind for up to about a minute.
+pub const OPENRGB_PORT_WAIT: Duration = Duration::from_secs(90);
+
+/// True when `127.0.0.1:port` can be bound without `SO_REUSEADDR`.
+///
+/// OpenRGB 1.0rc2 binds that way, so a leftover TIME_WAIT on the local port
+/// makes this fail even when nothing is listening. Rust's `TcpListener` sets
+/// `SO_REUSEADDR` on Unix and would miss that case.
+pub fn openrgb_port_bindable(port: u16) -> bool {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return false;
+        }
+        let addr = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: port.to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from(std::net::Ipv4Addr::LOCALHOST).to_be(),
+            },
+            sin_zero: [0; 8],
+        };
+        let rc = libc::bind(
+            fd,
+            &addr as *const libc::sockaddr_in as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        );
+        libc::close(fd);
+        rc == 0
+    }
+}
+
 /// True when the kernel has a LISTEN socket on `port`. This does not open a
 /// TCP connection, so OpenRGB never sees a bare probe.
 pub fn openrgb_listening(host: &str, port: u16) -> bool {
@@ -439,8 +471,9 @@ pub fn previous_launch_pids(binary: &Path) -> Vec<u32> {
     pids
 }
 
-/// Wait until the SDK port has no LISTEN socket and no leftover process from
-/// this OpenRGB binary or mount. Returns false if cancelled or timed out.
+/// Wait until a no-`SO_REUSEADDR` bind to the SDK port succeeds and no leftover
+/// process from this OpenRGB binary or mount is alive. Returns false if
+/// cancelled or timed out. Logs once while waiting, not on every tick.
 pub fn wait_for_openrgb_launch_slot(
     port: u16,
     binary: &Path,
@@ -448,24 +481,35 @@ pub fn wait_for_openrgb_launch_slot(
     cancel: &AtomicBool,
 ) -> bool {
     let start = Instant::now();
+    let mut delay = Duration::from_millis(100);
+    let mut logged = false;
     loop {
         if cancel.load(Ordering::SeqCst) {
             return false;
         }
         let leftovers = previous_launch_pids(binary);
-        if !port_has_listen_socket(port) && leftovers.is_empty() {
+        if leftovers.is_empty() && openrgb_port_bindable(port) {
             return true;
         }
         if start.elapsed() >= timeout {
             warn!(
                 port,
                 leftovers = leftovers.len(),
-                listening = port_has_listen_socket(port),
+                bindable = openrgb_port_bindable(port),
                 "OpenRGB launch slot did not become free"
             );
             return false;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        if !logged {
+            info!(
+                port,
+                leftovers = leftovers.len(),
+                "waiting for OpenRGB SDK port to become bindable"
+            );
+            logged = true;
+        }
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_secs(2));
     }
 }
 
@@ -669,7 +713,8 @@ pub fn wait_for_openrgb_backoff_until(
             return false;
         }
         // Check the listen table first so a down server is not probed at all.
-        // Once the port is bound, confirm with one SDK handshake.
+        // Once the port is bound, confirm with one SDK handshake. Dropping the
+        // client closes our side first.
         if port_has_listen_socket(port) && openrgb_sdk_ready(host, port) {
             return true;
         }

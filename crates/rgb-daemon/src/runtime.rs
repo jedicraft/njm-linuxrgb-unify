@@ -45,6 +45,7 @@ pub struct DaemonRuntime {
     settle_devices: Vec<String>,
     persist_dirty: bool,
     persist_after: Option<Instant>,
+    openrgb_closed: bool,
 }
 
 impl DaemonRuntime {
@@ -82,7 +83,15 @@ impl DaemonRuntime {
             settle_devices: Vec::new(),
             persist_dirty: false,
             persist_after: None,
+            openrgb_closed: false,
         }
+    }
+
+    /// Close the SDK client before OpenRGB is signalled, so TIME_WAIT stays on
+    /// our ephemeral port instead of local port 6742.
+    pub fn close_openrgb_client(&mut self) {
+        self.openrgb_closed = true;
+        self.engine.disconnect_backend(BackendKind::OpenRgb);
     }
 
     fn mark_live_dirty(&mut self) {
@@ -560,7 +569,7 @@ impl DaemonRuntime {
     fn snapshot(&mut self) -> rgb_core::Result<serde_json::Value> {
         let devices = self.engine.discover_all();
         let mut openrgb = Vec::new();
-        if self.engine.backend_available(BackendKind::OpenRgb) {
+        if !self.openrgb_closed && self.engine.backend_available(BackendKind::OpenRgb) {
             if let Ok(snapshot) = snapshot_live(
                 &self.config.openrgb_host,
                 self.config.openrgb_port,
@@ -711,7 +720,9 @@ impl DaemonRuntime {
 
     fn import_openrgb(&mut self, path: Option<String>, save_as: Option<String>) -> DaemonResponse {
         let ownership = self.engine.ownership().clone();
-        let imported = if let Some(path) = path {
+        let imported = if self.openrgb_closed {
+            Err(rgb_core::CoreError::msg("OpenRGB SDK client is closed"))
+        } else if let Some(path) = path {
             import_openrgb_orp(std::path::Path::new(&path), &ownership)
         } else {
             match snapshot_live(

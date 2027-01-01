@@ -1,7 +1,7 @@
 use rgb_daemon::openrgb_launch::{
     cmdline_is_openrgb_runtime, cmdline_is_openrgb_server, cmdline_looks_like_openrgb,
-    launch_openrgb, openrgb_listening, should_restart_managed_launch, stop_managed_openrgb,
-    wait_for_openrgb_launch_slot, OPENRGB_READY_GRACE, OPENRGB_STOP_GRACE,
+    launch_openrgb, openrgb_listening, openrgb_port_bindable, should_restart_managed_launch,
+    stop_managed_openrgb, wait_for_openrgb_launch_slot, OPENRGB_READY_GRACE, OPENRGB_STOP_GRACE,
 };
 use std::fs;
 use std::net::TcpListener;
@@ -254,4 +254,114 @@ PY
         launch_count, 1,
         "dying previous server must produce exactly one launch"
     );
+}
+
+#[test]
+fn bound_port_blocks_launch_until_test_bind_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    // Bound, not listening, and without SO_REUSEADDR: the same bind OpenRGB uses
+    // fails while this socket exists, even though nothing is in LISTEN.
+    let holder_script = dir.path().join("hold_bound.py");
+    fs::write(
+        &holder_script,
+        format!(
+            r#"#!/usr/bin/env python3
+import socket, time
+sock = socket.socket()
+sock.bind(("127.0.0.1", {port}))
+time.sleep(30)
+"#
+        ),
+    )
+    .unwrap();
+    let mut holder = std::process::Command::new("python3")
+        .arg(&holder_script)
+        .spawn()
+        .unwrap();
+    let hold_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < hold_deadline && openrgb_port_bindable(port) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !openrgb_listening("127.0.0.1", port),
+        "a bound non-listening socket must not look like a listener"
+    );
+    assert!(
+        !openrgb_port_bindable(port),
+        "test bind without SO_REUSEADDR must fail while the port is held"
+    );
+
+    let launches = dir.path().join("launches");
+    let appimage = dir.path().join("OpenRGB_fake.AppImage");
+    fs::write(
+        &appimage,
+        format!(
+            r#"#!/bin/sh
+port={port}
+child=0
+for arg in "$@"; do
+  if [ "$child" = 1 ]; then
+    port="$arg"
+    child=0
+  fi
+  if [ "$arg" = "--server-port" ]; then
+    child=1
+  fi
+done
+echo launch >> "{launches}"
+python3 - "$port" <<'PY'
+import socket, sys, time
+port = int(sys.argv[1])
+sock = socket.socket()
+try:
+    sock.bind(("127.0.0.1", port))
+except OSError:
+    print("Could not bind network socket. Is port already being used?", file=sys.stderr)
+    sys.exit(1)
+sock.listen(1)
+time.sleep(30)
+PY
+"#,
+            launches = launches.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&appimage).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&appimage, perms).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let waited = wait_for_openrgb_launch_slot(port, &appimage, Duration::from_millis(400), &cancel);
+    assert!(
+        !waited,
+        "must not launch while a no-REUSEADDR bind would fail"
+    );
+    assert!(!launches.exists());
+
+    let _ = holder.kill();
+    let _ = holder.wait();
+    let slot_free = wait_for_openrgb_launch_slot(port, &appimage, Duration::from_secs(3), &cancel);
+    assert!(slot_free, "launch slot should free after the holder closes");
+    assert!(openrgb_port_bindable(port));
+
+    let mut managed = launch_openrgb(&appimage, port).expect("launch after bind succeeds");
+    let ready_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < ready_deadline && !openrgb_listening("127.0.0.1", port) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let listening = openrgb_listening("127.0.0.1", port);
+    let launch_count = fs::read_to_string(&launches)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    stop_managed_openrgb(&mut managed);
+    assert!(
+        listening,
+        "OpenRGB stand-in should bind after the port is free"
+    );
+    assert_eq!(launch_count, 1, "held port must produce exactly one launch");
 }

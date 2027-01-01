@@ -143,6 +143,7 @@ async fn main() -> anyhow::Result<()> {
         if let Err(err) = rt.persist_live_now() {
             warn!(error = %err, "failed to persist live state on shutdown");
         }
+        rt.close_openrgb_client();
     }
 
     if let Some(mut managed) = openrgb_managed.lock().await.take() {
@@ -233,7 +234,12 @@ async fn supervise_openrgb(
         let wait_binary = binary.clone();
         let wait_stop = stop.clone();
         let slot_free = tokio::task::spawn_blocking(move || {
-            wait_for_openrgb_launch_slot(port, &wait_binary, Duration::from_secs(20), &wait_stop)
+            wait_for_openrgb_launch_slot(
+                port,
+                &wait_binary,
+                rgb_daemon::openrgb_launch::OPENRGB_PORT_WAIT,
+                &wait_stop,
+            )
         })
         .await
         .unwrap_or(false);

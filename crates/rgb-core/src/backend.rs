@@ -57,6 +57,9 @@ pub trait LightingBackend: Send {
             Err(err) => BackendAvailability::down(err.to_string()),
         }
     }
+
+    /// Drop any live connection. OpenRGB uses this so the client closes first.
+    fn disconnect(&mut self) {}
 }
 
 /// LCD control implemented by the Lian Li backend.
