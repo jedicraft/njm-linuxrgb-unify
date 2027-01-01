@@ -156,7 +156,7 @@ run_cutover() {
           fi
         done
       fi
-      udevadm control --reload-rules >/dev/null 2>&1 || true
+      mask_package_g810_rules
     fi
   fi
   CONFIG_HOME="$(xdg_config)"
@@ -169,6 +169,42 @@ run_cutover() {
     fi
     echo "Disabled $desktop"
   done
+}
+
+mask_package_g810_rules() {
+  stamp="/etc/udev/rules.d/.rgb-master-g810-masks"
+  found=0
+  echo "Masking package udev rules that invoke g810-led:"
+  for dir in /lib/udev/rules.d /usr/lib/udev/rules.d; do
+    [ -d "$dir" ] || continue
+    for rules in "$dir"/*.rules; do
+      [ -f "$rules" ] || continue
+      if ! grep -q 'g810-led' "$rules" 2>/dev/null; then
+        continue
+      fi
+      name="$(basename "$rules")"
+      dest="/etc/udev/rules.d/$name"
+      found=1
+      if [ -e "$dest" ] || [ -L "$dest" ]; then
+        echo "  skip $rules: $dest already exists"
+        continue
+      fi
+      ln -s /dev/null "$dest"
+      echo "  masked $rules -> $dest -> /dev/null"
+      if [ ! -f "$stamp" ] || ! grep -qx "$name" "$stamp" 2>/dev/null; then
+        printf '%s\n' "$name" >> "$stamp"
+      fi
+    done
+  done
+  if [ "$found" -eq 0 ]; then
+    echo "  (no package udev rules invoking g810-led were found)"
+  fi
+  if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload
+    echo "Ran udevadm control --reload"
+  else
+    echo "udevadm is not available; skipped reload"
+  fi
 }
 
 remove_stale_system_binaries() {

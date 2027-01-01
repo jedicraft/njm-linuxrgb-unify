@@ -17,6 +17,18 @@ if [ "$(id -u)" -eq 0 ]; then
   rm -f /usr/lib/systemd/system-sleep/rgb-master
   rm -f /etc/udev/rules.d/99-rgb-master-hotplug.rules
   rm -f /etc/udev/rules.d/99-rgb-master-input.rules
+  stamp="/etc/udev/rules.d/.rgb-master-g810-masks"
+  if [ -f "$stamp" ]; then
+    while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      dest="/etc/udev/rules.d/$name"
+      if [ -L "$dest" ] && [ "$(readlink "$dest")" = "/dev/null" ]; then
+        rm -f "$dest"
+        echo "Removed rgb-master udev mask $dest"
+      fi
+    done < "$stamp"
+    rm -f "$stamp"
+  fi
   rm -f /usr/local/bin/rgb-masterd /usr/local/bin/rgb-master /usr/local/bin/rgb-master-ui
   rm -f /usr/local/lib/rgb-master/hotplug
   systemctl daemon-reload >/dev/null 2>&1 || true

@@ -140,7 +140,7 @@ The installer does **not** disable existing OpenRGB autostart or `g810-led` serv
 sudo ./deploy/install.sh --cutover
 ```
 
-`--cutover` prints every autostart file, systemd unit, and udev hook it will disable, including `g810-led.service` and `g810-led-reboot.service`, then disables them. System units and udev rules need root.
+`--cutover` prints every autostart file, systemd unit, and udev hook it will disable, including `g810-led.service` and `g810-led-reboot.service`, then disables them. System units and udev rules need root. As root, cutover also masks any package udev rule under `/lib/udev/rules.d` or `/usr/lib/udev/rules.d` that invokes `g810-led`, by creating a same-named symlink to `/dev/null` in `/etc/udev/rules.d` when that name is free, then reloads udev. `sudo ./deploy/uninstall.sh` removes only the mask links it created.
 
 If another process still writes the keyboard LED interface, `rgb-masterd` logs a best-effort warning.
 
