@@ -25,6 +25,16 @@ pub struct OpenRgbProcess {
 
 /// Detect already-running OpenRGB processes so a second instance is never spawned.
 pub fn running_openrgb_processes() -> Vec<OpenRgbProcess> {
+    scan_openrgb_processes(cmdline_looks_like_openrgb)
+}
+
+/// OpenRGB server processes only. The type-2 AppImage runtime holds the FUSE
+/// mount and is not a second SDK server.
+pub fn running_openrgb_servers() -> Vec<OpenRgbProcess> {
+    scan_openrgb_processes(cmdline_is_openrgb_server)
+}
+
+fn scan_openrgb_processes(pred: fn(&str) -> bool) -> Vec<OpenRgbProcess> {
     let mut found = Vec::new();
     let Ok(entries) = fs::read_dir("/proc") else {
         return found;
@@ -34,31 +44,35 @@ pub fn running_openrgb_processes() -> Vec<OpenRgbProcess> {
             Ok(pid) => pid,
             Err(_) => continue,
         };
-        let cmdline_path = entry.path().join("cmdline");
-        let Ok(raw) = fs::read(&cmdline_path) else {
+        let Some(cmdline) = read_cmdline(pid) else {
             continue;
         };
-        if raw.is_empty() {
-            continue;
-        }
-        let cmdline = raw
-            .split(|b| *b == 0)
-            .filter(|part| !part.is_empty())
-            .map(|part| String::from_utf8_lossy(part).into_owned())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if cmdline_looks_like_openrgb(&cmdline) {
+        if pred(&cmdline) {
             found.push(OpenRgbProcess { pid, cmdline });
         }
     }
     found
 }
 
+fn read_cmdline(pid: u32) -> Option<String> {
+    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    if raw.is_empty() {
+        return None;
+    }
+    Some(
+        raw.split(|b| *b == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
 pub fn gui_without_sdk_reason(host: &str, port: u16) -> Option<String> {
     if openrgb_listening(host, port) {
         return None;
     }
-    let processes = running_openrgb_processes();
+    let processes = running_openrgb_servers();
     if processes.is_empty() {
         return None;
     }
@@ -115,10 +129,17 @@ fn home_for_user(user: &str) -> Option<PathBuf> {
     None
 }
 
+/// OpenRGB instance started by this daemon.
+pub struct ManagedOpenRgb {
+    pub child: Child,
+    pub pgid: u32,
+    pub binary: PathBuf,
+}
+
 /// Launch OpenRGB from a resolved binary or AppImage, never a `/tmp/.mount_OpenRG*` leftover.
 /// `--config` points at the invoking user's OpenRGB directory so saved ARGB zone
 /// sizes (`sizes.ors`) and detector settings stay in place.
-pub fn launch_openrgb(binary: &Path, port: u16) -> anyhow::Result<Child> {
+pub fn launch_openrgb(binary: &Path, port: u16) -> anyhow::Result<ManagedOpenRgb> {
     if !binary.exists() {
         anyhow::bail!("OpenRGB executable not found at {}", binary.display());
     }
@@ -134,9 +155,9 @@ pub fn launch_openrgb(binary: &Path, port: u16) -> anyhow::Result<Child> {
     if let Some(reason) = gui_without_sdk_reason("127.0.0.1", port) {
         anyhow::bail!("{reason}");
     }
-    if !running_openrgb_processes().is_empty() {
+    if !running_openrgb_servers().is_empty() {
         anyhow::bail!(
-            "refusing to launch a second OpenRGB instance while another OpenRGB process is already running"
+            "refusing to launch a second OpenRGB instance while another OpenRGB server is already running"
         );
     }
     info!(path = %path.display(), port, "launching headless OpenRGB SDK server");
@@ -160,12 +181,37 @@ pub fn launch_openrgb(binary: &Path, port: u16) -> anyhow::Result<Child> {
     // daemon stop can tear the whole server tree down.
     command.process_group(0);
     let child = command.spawn()?;
-    Ok(child)
+    let pgid = child.id();
+    Ok(ManagedOpenRgb {
+        child,
+        pgid,
+        binary: path,
+    })
+}
+
+impl ManagedOpenRgb {
+    pub fn child_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
 }
 
 /// True for OpenRGB binaries, AppImages, and the AppImage runtime children
 /// (`AppRun` / `AppRun.wrapped` under `/tmp/.mount_OpenRG*`).
 pub fn cmdline_looks_like_openrgb(cmdline: &str) -> bool {
+    cmdline_is_openrgb_runtime(cmdline) || cmdline_is_openrgb_server(cmdline)
+}
+
+/// Type-2 AppImage runtime. It holds the FUSE mount; `AppRun.wrapped` depends on it.
+pub fn cmdline_is_openrgb_runtime(cmdline: &str) -> bool {
+    let lower = cmdline.to_ascii_lowercase();
+    lower.contains("openrgb") && lower.contains(".appimage")
+}
+
+/// The process that actually serves the SDK: `openrgb` or `AppRun.wrapped`.
+pub fn cmdline_is_openrgb_server(cmdline: &str) -> bool {
+    if cmdline_is_openrgb_runtime(cmdline) {
+        return false;
+    }
     let lower = cmdline.to_ascii_lowercase();
     if lower.contains("openrgb") {
         return true;
@@ -180,76 +226,124 @@ pub fn cmdline_looks_like_openrgb(cmdline: &str) -> bool {
         && (lower.contains("openrg") || lower.contains(".mount_openrg"))
 }
 
-pub fn descendant_pids(root: u32) -> Vec<u32> {
-    let mut children: Vec<(u32, u32)> = Vec::new();
+pub fn process_group_id(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let end = stat.rfind(')')?;
+    let rest = stat.get(end + 2..)?;
+    rest.split_whitespace().nth(2)?.parse().ok()
+}
+
+fn process_exe(pid: u32) -> Option<PathBuf> {
+    fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+fn mount_dir_from_path(path: &Path) -> Option<PathBuf> {
+    let text = path.to_string_lossy();
+    let marker = "/.mount_OpenRG";
+    let idx = text.find(marker)?;
+    let start = idx + 1;
+    let rest = &text[start..];
+    let end = rest.find('/').unwrap_or(rest.len());
+    Some(PathBuf::from(&text[..start + end]))
+}
+
+/// PIDs that belong to this daemon's OpenRGB launch, including the reparented
+/// AppImage runtime that holds the FUSE mount.
+pub fn managed_openrgb_pids(managed: &ManagedOpenRgb) -> Vec<u32> {
+    let mut mount_dirs = Vec::new();
+    let mut pids = Vec::new();
+    let binary = managed.binary.to_string_lossy();
     let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
+        return vec![managed.child.id()];
     };
     for entry in entries.flatten() {
         let pid: u32 = match entry.file_name().to_string_lossy().parse() {
             Ok(pid) => pid,
             Err(_) => continue,
         };
-        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        if let Some(ppid) = stat_ppid(&stat) {
-            children.push((pid, ppid));
-        }
-    }
-    let mut tree = vec![root];
-    let mut i = 0;
-    while i < tree.len() {
-        let parent = tree[i];
-        for (pid, ppid) in &children {
-            if *ppid == parent && !tree.contains(pid) {
-                tree.push(*pid);
+        let cmdline = read_cmdline(pid).unwrap_or_default();
+        let exe = process_exe(pid);
+        let in_group = process_group_id(pid) == Some(managed.pgid)
+            && pid != std::process::id()
+            && (cmdline_looks_like_openrgb(&cmdline)
+                || exe
+                    .as_ref()
+                    .is_some_and(|path| mount_dir_from_path(path).is_some()));
+        let same_image = !binary.is_empty() && cmdline.contains(binary.as_ref());
+        if in_group || same_image {
+            pids.push(pid);
+            if let Some(exe) = exe.as_ref().and_then(|path| mount_dir_from_path(path)) {
+                mount_dirs.push(exe);
+            }
+            if let Some(dir) =
+                mount_dir_from_path(Path::new(cmdline.split_whitespace().next().unwrap_or("")))
+            {
+                mount_dirs.push(dir);
             }
         }
-        i += 1;
     }
-    tree
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let pid: u32 = match entry.file_name().to_string_lossy().parse() {
+                Ok(pid) => pid,
+                Err(_) => continue,
+            };
+            if pids.contains(&pid) {
+                continue;
+            }
+            let cmdline = read_cmdline(pid).unwrap_or_default();
+            let exe = process_exe(pid);
+            let under_mount = mount_dirs.iter().any(|dir| {
+                cmdline.contains(&*dir.to_string_lossy())
+                    || exe.as_ref().is_some_and(|path| path.starts_with(dir))
+            });
+            if under_mount {
+                pids.push(pid);
+            }
+        }
+    }
+    if pids.is_empty() {
+        pids.push(managed.child.id());
+    }
+    pids
 }
 
-fn stat_ppid(stat: &str) -> Option<u32> {
-    let end = stat.rfind(')')?;
-    let rest = stat.get(end + 2..)?;
-    rest.split_whitespace().nth(1)?.parse().ok()
-}
-
-/// Stop an OpenRGB server this daemon started, including AppImage children.
-pub fn stop_openrgb_child(child: &mut Child) {
-    let root = child.id();
-    let tree = descendant_pids(root);
+/// Stop an OpenRGB server this daemon started, including the reparented
+/// AppImage runtime. Foreign OpenRGB instances are left alone.
+pub fn stop_managed_openrgb(managed: &mut ManagedOpenRgb) {
+    let pids = managed_openrgb_pids(managed);
     unsafe {
-        libc::killpg(root as i32, libc::SIGTERM);
+        libc::killpg(managed.pgid as i32, libc::SIGTERM);
     }
-    for pid in &tree {
+    for pid in &pids {
         unsafe {
             libc::kill(*pid as i32, libc::SIGTERM);
         }
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
-        if descendant_pids(root).iter().all(|pid| !pid_alive(*pid)) {
-            let _ = child.wait();
-            info!(pid = root, "stopped managed OpenRGB server");
+        if managed_openrgb_pids(managed)
+            .iter()
+            .all(|pid| !pid_alive(*pid))
+        {
+            let _ = managed.child.wait();
+            info!(pid = managed.pgid, "stopped managed OpenRGB server");
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     unsafe {
-        libc::killpg(root as i32, libc::SIGKILL);
+        libc::killpg(managed.pgid as i32, libc::SIGKILL);
     }
-    for pid in descendant_pids(root) {
+    for pid in managed_openrgb_pids(managed) {
         unsafe {
             libc::kill(pid as i32, libc::SIGKILL);
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = managed.child.kill();
+    let _ = managed.child.wait();
     warn!(
-        pid = root,
+        pid = managed.pgid,
         "killed managed OpenRGB server after SIGTERM timeout"
     );
 }

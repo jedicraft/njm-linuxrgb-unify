@@ -61,11 +61,12 @@ impl DaemonRuntime {
         engine.register_lcd(Box::new(LianLiBackend::new(config.lianli_socket.clone())));
         engine.register_backend(Box::new(OptionalG512Backend::probe()));
         let store = ProfileStore::new(config.profile_dir.clone());
+        let default_profile = config.default_profile.clone();
         Self {
             config,
             engine,
             store,
-            active_profile: None,
+            active_profile: Some(default_profile),
             applied_backends: HashSet::new(),
             live: None,
             brightness: 100,

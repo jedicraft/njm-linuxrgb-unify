@@ -180,7 +180,16 @@ impl UiModel {
         self.error = None;
         self.backends = state.status.backends;
         self.profiles = state.profiles;
-        self.active_profile = state.status.active_profile;
+        if let Some(name) = state.status.active_profile {
+            self.active_profile = Some(name);
+        } else if self.active_profile.is_none() {
+            self.active_profile = self
+                .profiles
+                .iter()
+                .find(|name| name.as_str() == "default")
+                .cloned()
+                .or_else(|| self.profiles.first().cloned());
+        }
         if self.pending_brightness == Some(state.brightness) {
             self.pending_brightness = None;
         }
@@ -530,6 +539,19 @@ mod tests {
         replay.generations.insert("hid:0416:7395:1-10.1".into(), 1);
         model.apply_state(replay);
         assert_eq!(model.devices[0].color, newer);
+    }
+
+    #[test]
+    fn active_profile_stays_visible_when_openrgb_is_down() {
+        let mut model = UiModel::default();
+        let mut state = state_with(galahad(Some("Static"), Some(Rgb::DEFAULT_PURPLE)));
+        model.apply_state(state.clone());
+        assert_eq!(model.active_profile.as_deref(), Some("default"));
+
+        state.status.active_profile = None;
+        state.status.openrgb_up = false;
+        model.apply_state(state);
+        assert_eq!(model.active_profile.as_deref(), Some("default"));
     }
 
     #[test]
