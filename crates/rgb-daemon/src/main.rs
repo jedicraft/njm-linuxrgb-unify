@@ -3,8 +3,8 @@ use rgb_daemon::config::DaemonConfig;
 use rgb_daemon::ipc_server;
 use rgb_daemon::openrgb_discover::{resolve_openrgb, ResolveContext};
 use rgb_daemon::openrgb_launch::{
-    gui_without_sdk_reason, launch_openrgb, openrgb_listening, wait_for_openrgb,
-    wait_for_openrgb_backoff,
+    gui_without_sdk_reason, launch_openrgb, openrgb_listening, running_openrgb_processes,
+    stop_openrgb_child, wait_for_openrgb, wait_for_openrgb_backoff,
 };
 use rgb_daemon::runtime::{load_startup_profile, preview_loop, watch_backends, DaemonRuntime};
 use std::path::PathBuf;
@@ -61,23 +61,34 @@ async fn main() -> anyhow::Result<()> {
         if let Some(reason) = gui_without_sdk_reason(&config.openrgb_host, config.openrgb_port) {
             warn!("{reason}");
         } else {
-            let resolve_ctx = ResolveContext::from_process(
-                config.openrgb_bin.clone(),
-                config.openrgb_appimage.clone(),
-            );
-            match resolve_openrgb(&resolve_ctx)
-                .and_then(|path| launch_openrgb(&path, config.openrgb_port))
+            // A leftover OpenRGB autostart can race the daemon at login. Recheck
+            // after a short settle so we never start a second SDK server.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if openrgb_listening(&config.openrgb_host, config.openrgb_port)
+                || !running_openrgb_processes().is_empty()
             {
-                Ok(child) => {
-                    openrgb_child = Some(child);
-                    let host = config.openrgb_host.clone();
-                    let port = config.openrgb_port;
-                    tokio::task::spawn_blocking(move || {
-                        wait_for_openrgb(&host, port, Duration::from_secs(20));
-                    });
-                }
-                Err(err) => {
-                    warn!(error = %err, "could not launch OpenRGB; SDK will stay unavailable until a server appears")
+                info!(
+                    "OpenRGB already present after startup settle; not launching a second server"
+                );
+            } else {
+                let resolve_ctx = ResolveContext::from_process(
+                    config.openrgb_bin.clone(),
+                    config.openrgb_appimage.clone(),
+                );
+                match resolve_openrgb(&resolve_ctx)
+                    .and_then(|path| launch_openrgb(&path, config.openrgb_port))
+                {
+                    Ok(child) => {
+                        openrgb_child = Some(child);
+                        let host = config.openrgb_host.clone();
+                        let port = config.openrgb_port;
+                        tokio::task::spawn_blocking(move || {
+                            wait_for_openrgb(&host, port, Duration::from_secs(20));
+                        });
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "could not launch OpenRGB; SDK will stay unavailable until a server appears")
+                    }
                 }
             }
         }
@@ -124,21 +135,28 @@ async fn main() -> anyhow::Result<()> {
 
     let watch = watch_backends(runtime.clone());
     let preview = preview_loop(runtime.clone());
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         result = serve => result?,
         _ = watch => {}
         _ = preview => {}
         _ = tokio::signal::ctrl_c() => {
             info!("shutting down rgb-masterd");
-            let mut rt = runtime.lock().await;
-            if let Err(err) = rt.persist_live_now() {
-                warn!(error = %err, "failed to persist live state on shutdown");
-            }
+        }
+        _ = sigterm.recv() => {
+            info!("shutting down rgb-masterd");
+        }
+    }
+
+    {
+        let mut rt = runtime.lock().await;
+        if let Err(err) = rt.persist_live_now() {
+            warn!(error = %err, "failed to persist live state on shutdown");
         }
     }
 
     if let Some(mut child) = openrgb_child {
-        let _ = child.kill();
+        stop_openrgb_child(&mut child);
     }
     let _ = std::fs::remove_file(&config.socket_path);
     Ok(())

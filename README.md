@@ -67,7 +67,7 @@ CLI commands: `status`, `devices`, `apply <profile>`, `set-color <device> <#RRGG
 
 The UI polls `state` on the control socket. Live color and mode changes apply immediately and, after a short settle, persist to the active profile. **Save profile** writes a new named TOML under the daemon profile directory.
 
-Closing the control window hides it. The tray icon stays. **Quit UI** in the tray menu exits the UI process. The daemon keeps running either way.
+The tray process never opens a window itself. **Open window** starts a separate `rgb-master-ui --window` child. Closing that window exits only the child; the tray stays. **Quit UI** stops the window child and the tray. A second tray launch exits quietly. The daemon keeps running either way.
 
 ## Keyboard (G512/G513)
 

@@ -1,26 +1,18 @@
-//! Tray vs window lifetime. Closing the window hides it; only Quit exits the UI.
+//! Tray vs window lifetime. The tray process never hosts the control window.
 
-/// What the UI process should do when the control window is closed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CloseAction {
-    /// Close/hide the window and keep the tray process running.
-    HideWindow,
-    /// Tear down the UI process. The daemon is a separate service and keeps running.
-    ExitUi,
+/// Tray mode must not create a native window. `--window` and screenshot modes do.
+pub fn tray_process_creates_window() -> bool {
+    false
 }
 
-/// Decide close-vs-quit. The window X button hides; tray **Quit UI** exits.
-pub fn action_for_window_close(quit_requested: bool) -> CloseAction {
-    if quit_requested {
-        CloseAction::ExitUi
-    } else {
-        CloseAction::HideWindow
-    }
+/// A `--window` process never starts a tray icon.
+pub fn window_process_creates_tray() -> bool {
+    false
 }
 
-/// Tray mode must not create a native window until the user opens one.
-pub fn create_window_at_startup(open_window: bool, screenshot: bool) -> bool {
-    open_window || screenshot
+/// Open should spawn a window child only when none is already running.
+pub fn should_spawn_window_child(window_already_running: bool) -> bool {
+    !window_already_running
 }
 
 #[cfg(test)]
@@ -28,15 +20,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn window_close_hides_and_tray_quit_exits_ui() {
-        assert_eq!(action_for_window_close(false), CloseAction::HideWindow);
-        assert_eq!(action_for_window_close(true), CloseAction::ExitUi);
+    fn tray_never_creates_a_window_and_window_never_creates_a_tray() {
+        assert!(!tray_process_creates_window());
+        assert!(!window_process_creates_tray());
     }
 
     #[test]
-    fn tray_mode_creates_no_window_until_open() {
-        assert!(!create_window_at_startup(false, false));
-        assert!(create_window_at_startup(true, false));
-        assert!(create_window_at_startup(false, true));
+    fn open_does_not_spawn_a_second_window() {
+        assert!(should_spawn_window_child(false));
+        assert!(!should_spawn_window_child(true));
     }
 }

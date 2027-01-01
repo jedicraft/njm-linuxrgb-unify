@@ -2,7 +2,7 @@ use crate::tray::TrayFlags;
 use eframe::egui::{self, Color32, RichText};
 use rgb_core::color::Rgb;
 use rgb_core::ipc::DaemonRequest;
-use rgb_ui::{action_for_window_close, Client, CloseAction, UiModel, UiWorker};
+use rgb_ui::{Client, UiModel, UiWorker};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +11,6 @@ pub struct MasterApp {
     worker: UiWorker,
     model: UiModel,
     flags: Arc<TrayFlags>,
-    show_window: bool,
     screenshot_window: Option<std::path::PathBuf>,
     screenshot_menu: Option<std::path::PathBuf>,
     frames: u32,
@@ -22,7 +21,6 @@ impl MasterApp {
     pub fn new(
         client: Client,
         flags: Arc<TrayFlags>,
-        show_window: bool,
         screenshot_window: Option<std::path::PathBuf>,
         screenshot_menu: Option<std::path::PathBuf>,
     ) -> Self {
@@ -32,7 +30,6 @@ impl MasterApp {
             worker: UiWorker::spawn(client),
             model,
             flags,
-            show_window,
             screenshot_window,
             screenshot_menu,
             frames: 0,
@@ -44,25 +41,12 @@ impl MasterApp {
 impl eframe::App for MasterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frames = self.frames.saturating_add(1);
-        self.flags.attach_ctx(ctx);
-        let quit = self.flags.quit.load(Ordering::SeqCst);
-        if ctx.input(|i| i.viewport().close_requested())
-            && action_for_window_close(quit) == CloseAction::HideWindow
-        {
-            // Let the native window close. main() keeps the tray process alive
-            // and will recreate a painted window the next time Open is chosen.
-            tracing::info!("control window close");
-        }
-        if quit {
+        if self.flags.quit.load(Ordering::SeqCst) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        if self.flags.open_window.swap(false, Ordering::SeqCst) {
-            self.show_window = true;
-            self.visible_frames = 0;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            ctx.request_repaint();
+        if ctx.input(|i| i.viewport().close_requested()) {
+            tracing::info!("control window close");
         }
         let snapshot = self.worker.snapshot();
         if let Some(state) = snapshot.state {
@@ -108,9 +92,7 @@ impl eframe::App for MasterApp {
         }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        tracing::info!("control window close");
-    }
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {}
 }
 
 impl MasterApp {

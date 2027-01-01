@@ -8,3 +8,5 @@ Terminal=false
 Categories=Settings;HardwareSettings;
 StartupNotify=false
 StartupWMClass=rgb-master
+X-KDE-StartupNotify=false
+X-GNOME-UsesNotifications=false

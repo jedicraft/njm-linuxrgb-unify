@@ -1,5 +1,4 @@
 use crate::icon::argb_icon;
-use eframe::egui;
 use ksni::menu::{MenuItem, StandardItem, SubMenu};
 use ksni::TrayMethods;
 use rgb_ui::Client;
@@ -9,7 +8,6 @@ use std::sync::{Arc, Mutex};
 pub struct TrayFlags {
     pub open_window: AtomicBool,
     pub quit: AtomicBool,
-    ctx: Mutex<Option<egui::Context>>,
 }
 
 impl TrayFlags {
@@ -17,28 +15,15 @@ impl TrayFlags {
         Arc::new(Self {
             open_window: AtomicBool::new(false),
             quit: AtomicBool::new(false),
-            ctx: Mutex::new(None),
         })
-    }
-
-    pub fn attach_ctx(&self, ctx: &egui::Context) {
-        *self.ctx.lock().unwrap() = Some(ctx.clone());
-    }
-
-    fn wake(&self) {
-        if let Some(ctx) = self.ctx.lock().unwrap().as_ref() {
-            ctx.request_repaint();
-        }
     }
 
     pub fn request_open(&self) {
         self.open_window.store(true, Ordering::SeqCst);
-        self.wake();
     }
 
     pub fn request_quit(&self) {
         self.quit.store(true, Ordering::SeqCst);
-        self.wake();
     }
 }
 

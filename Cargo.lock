@@ -2719,6 +2719,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "rgb-core",
  "rgb-g512",
  "rgb-lianli",

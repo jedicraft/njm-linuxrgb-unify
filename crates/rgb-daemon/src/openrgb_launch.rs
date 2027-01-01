@@ -1,6 +1,7 @@
 use crate::openrgb_discover::is_ephemeral_mount;
 use std::fs;
 use std::net::TcpStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -46,13 +47,7 @@ pub fn running_openrgb_processes() -> Vec<OpenRgbProcess> {
             .map(|part| String::from_utf8_lossy(part).into_owned())
             .collect::<Vec<_>>()
             .join(" ");
-        let argv0 = cmdline.split_whitespace().next().unwrap_or("");
-        let base = Path::new(argv0)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(argv0)
-            .to_ascii_lowercase();
-        if base == "openrgb" || (base.starts_with("openrgb") && base.ends_with(".appimage")) {
+        if cmdline_looks_like_openrgb(&cmdline) {
             found.push(OpenRgbProcess { pid, cmdline });
         }
     }
@@ -161,8 +156,106 @@ pub fn launch_openrgb(binary: &Path, port: u16) -> anyhow::Result<Child> {
             command.arg("--config").arg(&config_dir);
         }
     }
+    // Keep the AppImage runtime and AppRun.wrapped in one process group so
+    // daemon stop can tear the whole server tree down.
+    command.process_group(0);
     let child = command.spawn()?;
     Ok(child)
+}
+
+/// True for OpenRGB binaries, AppImages, and the AppImage runtime children
+/// (`AppRun` / `AppRun.wrapped` under `/tmp/.mount_OpenRG*`).
+pub fn cmdline_looks_like_openrgb(cmdline: &str) -> bool {
+    let lower = cmdline.to_ascii_lowercase();
+    if lower.contains("openrgb") {
+        return true;
+    }
+    let argv0 = cmdline.split_whitespace().next().unwrap_or("");
+    let base = Path::new(argv0)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(argv0)
+        .to_ascii_lowercase();
+    (base == "apprun" || base == "apprun.wrapped" || base == "appimage")
+        && (lower.contains("openrg") || lower.contains(".mount_openrg"))
+}
+
+pub fn descendant_pids(root: u32) -> Vec<u32> {
+    let mut children: Vec<(u32, u32)> = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let pid: u32 = match entry.file_name().to_string_lossy().parse() {
+            Ok(pid) => pid,
+            Err(_) => continue,
+        };
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if let Some(ppid) = stat_ppid(&stat) {
+            children.push((pid, ppid));
+        }
+    }
+    let mut tree = vec![root];
+    let mut i = 0;
+    while i < tree.len() {
+        let parent = tree[i];
+        for (pid, ppid) in &children {
+            if *ppid == parent && !tree.contains(pid) {
+                tree.push(*pid);
+            }
+        }
+        i += 1;
+    }
+    tree
+}
+
+fn stat_ppid(stat: &str) -> Option<u32> {
+    let end = stat.rfind(')')?;
+    let rest = stat.get(end + 2..)?;
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Stop an OpenRGB server this daemon started, including AppImage children.
+pub fn stop_openrgb_child(child: &mut Child) {
+    let root = child.id();
+    let tree = descendant_pids(root);
+    unsafe {
+        libc::killpg(root as i32, libc::SIGTERM);
+    }
+    for pid in &tree {
+        unsafe {
+            libc::kill(*pid as i32, libc::SIGTERM);
+        }
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if descendant_pids(root).iter().all(|pid| !pid_alive(*pid)) {
+            let _ = child.wait();
+            info!(pid = root, "stopped managed OpenRGB server");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    unsafe {
+        libc::killpg(root as i32, libc::SIGKILL);
+    }
+    for pid in descendant_pids(root) {
+        unsafe {
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    warn!(
+        pid = root,
+        "killed managed OpenRGB server after SIGTERM timeout"
+    );
+}
+
+fn pid_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
 }
 
 pub fn wait_for_openrgb(host: &str, port: u16, timeout: Duration) -> bool {

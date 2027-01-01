@@ -9,3 +9,6 @@ Categories=Settings;HardwareSettings;
 X-GNOME-Autostart-enabled=true
 StartupNotify=false
 StartupWMClass=rgb-master
+X-KDE-StartupNotify=false
+X-KDE-autostart-after=panel
+X-GNOME-UsesNotifications=false
