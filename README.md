@@ -67,7 +67,7 @@ CLI commands: `status`, `devices`, `apply <profile>`, `set-color <device> <#RRGG
 
 The UI polls `state` on the control socket. Live color and mode changes apply immediately and, after a short settle, persist to the active profile. **Save profile** writes a new named TOML under the daemon profile directory.
 
-The tray process never opens a window itself. **Open window** starts a separate `rgb-master-ui --window` child. Closing that window exits only the child; the tray stays. **Quit UI** stops the window child and the tray. A second tray launch exits quietly. The daemon keeps running either way.
+The tray runs as `rgb-master-tray.service` and stays up while `rgb-master.service` is running. **Open window** starts a separate `rgb-master-ui --window` child. Closing that window exits only the child; the tray stays. **Stop lighting service** runs `systemctl --user stop rgb-master.service`, which also removes the tray. If the daemon socket is unreachable, the tray menu shows **Lighting service unreachable**. A second `rgb-master-ui` launch opens the control window instead of starting another tray.
 
 ## Keyboard (G512/G513)
 
@@ -126,7 +126,7 @@ Run as your desktop user. Paths come from `$HOME`, `$XDG_CONFIG_HOME`, `$XDG_DAT
 sudo ./deploy/install.sh --hooks
 ```
 
-That enables a systemd **user** service, starts the daemon, installs an XDG autostart entry for the tray, and adds a launcher item. The daemon launches OpenRGB headless (`--server`) with your OpenRGB config directory and never starts a second instance if OpenRGB is already running. The saved default profile is applied at start, after resume, and on hotplug.
+That enables the systemd **user** units `rgb-master.service` and `rgb-master-tray.service`, starts the daemon, and adds a launcher item. The tray unit is bound to the daemon: stopping the lighting service removes the icon, and starting the service brings it back. Install removes the old `~/.config/autostart/rgb-master-ui.desktop` entry. The daemon launches OpenRGB headless (`--server`) with your OpenRGB config directory and never starts a second instance if OpenRGB is already running. The saved default profile is applied at start, after resume, and on hotplug.
 
 `--hooks` installs the hidraw hotplug rule, the G512/G513 input `uaccess` rule, and the systemd-sleep resume hook so they talk to the user-session socket under `/run/user/<uid>/rgb-master.sock`. It does not install `rgb-master`, `rgb-masterd`, or `rgb-master-ui` into `/usr/local/bin`. Those binaries stay in the desktop user's prefix, and `--hooks` removes stale `/usr/local/bin/rgb-master*` copies left by earlier installers.
 
@@ -165,4 +165,4 @@ Workspace tests cover:
 - OpenRGB auto-discovery precedence, AppImage selection, and `/tmp/.mount_OpenRG*` rejection
 - UI client driving `rgb-masterd` against a mock OpenRGB dummy device
 - Echo-press live state persisting across a daemon restart
-- Tray close-vs-quit policy (window X hides; Quit UI exits)
+- Tray stays with the lighting service; window close does not stop the tray

@@ -1,16 +1,12 @@
-use crate::tray::TrayFlags;
 use eframe::egui::{self, Color32, RichText};
 use rgb_core::color::Rgb;
 use rgb_core::ipc::DaemonRequest;
 use rgb_ui::{Client, UiModel, UiWorker};
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Duration;
 
 pub struct MasterApp {
     worker: UiWorker,
     model: UiModel,
-    flags: Arc<TrayFlags>,
     screenshot_window: Option<std::path::PathBuf>,
     screenshot_menu: Option<std::path::PathBuf>,
     frames: u32,
@@ -20,7 +16,6 @@ pub struct MasterApp {
 impl MasterApp {
     pub fn new(
         client: Client,
-        flags: Arc<TrayFlags>,
         screenshot_window: Option<std::path::PathBuf>,
         screenshot_menu: Option<std::path::PathBuf>,
     ) -> Self {
@@ -29,7 +24,6 @@ impl MasterApp {
         Self {
             worker: UiWorker::spawn(client),
             model,
-            flags,
             screenshot_window,
             screenshot_menu,
             frames: 0,
@@ -41,10 +35,6 @@ impl MasterApp {
 impl eframe::App for MasterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frames = self.frames.saturating_add(1);
-        if self.flags.quit.load(Ordering::SeqCst) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
         if ctx.input(|i| i.viewport().close_requested()) {
             tracing::info!("control window close");
         }

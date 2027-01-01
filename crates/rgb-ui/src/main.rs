@@ -61,12 +61,7 @@ fn main() -> eframe::Result<()> {
 
     if screenshot {
         let client = Client::new(socket);
-        return run_window(
-            client,
-            TrayFlags::new(),
-            args.screenshot_window,
-            args.screenshot_menu,
-        );
+        return run_window(client, args.screenshot_window, args.screenshot_menu);
     }
 
     if args.window {
@@ -91,7 +86,7 @@ fn run_window_process(socket: PathBuf) -> eframe::Result<()> {
     // Keep the control window out of KDE/X11 session restore.
     std::env::remove_var("SESSION_MANAGER");
     tracing::info!("control window open");
-    let result = run_window(Client::new(socket), TrayFlags::new(), None, None);
+    let result = run_window(Client::new(socket), None, None);
     tracing::info!("control window close");
     result
 }
@@ -100,8 +95,8 @@ fn run_tray_process(socket: PathBuf, socket_arg: Option<PathBuf>) -> eframe::Res
     let _lock = match try_acquire_tray_lock() {
         Ok(Some(lock)) => lock,
         Ok(None) => {
-            tracing::info!("rgb-master tray already running");
-            return Ok(());
+            tracing::info!("rgb-master tray already running; opening the control window");
+            return run_window_process(socket);
         }
         Err(err) => {
             tracing::warn!(error = %err, "could not acquire tray lock");
@@ -111,18 +106,13 @@ fn run_tray_process(socket: PathBuf, socket_arg: Option<PathBuf>) -> eframe::Res
 
     let client = Client::new(socket);
     let flags = TrayFlags::new();
-    let snapshot = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), 100u8, true)));
+    let snapshot = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), 100u8, true, false)));
     spawn_tray(client, flags.clone(), snapshot);
     tracing::info!("rgb-master tray running");
 
     let mut window_child: Option<Child> = None;
     loop {
         reap_window_child(&mut window_child);
-        if flags.quit.load(Ordering::SeqCst) {
-            stop_window_child(&mut window_child);
-            tracing::info!("rgb-master-ui exiting");
-            return Ok(());
-        }
         if flags.open_window.swap(false, Ordering::SeqCst) {
             let already_open = window_child_running(&window_child) || window_instance_running();
             if should_spawn_window_child(already_open) {
@@ -170,16 +160,8 @@ fn reap_window_child(child: &mut Option<Child>) {
     }
 }
 
-fn stop_window_child(child: &mut Option<Child>) {
-    if let Some(mut running) = child.take() {
-        let _ = running.kill();
-        let _ = running.wait();
-    }
-}
-
 fn run_window(
     client: Client,
-    flags: std::sync::Arc<TrayFlags>,
     screenshot_window: Option<PathBuf>,
     screenshot_menu: Option<PathBuf>,
 ) -> eframe::Result<()> {
@@ -221,7 +203,6 @@ fn run_window(
         Box::new(move |_cc| {
             Ok(Box::new(MasterApp::new(
                 client,
-                flags,
                 screenshot_window,
                 screenshot_menu,
             )))

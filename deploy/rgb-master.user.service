@@ -1,6 +1,9 @@
 [Unit]
 Description=rgb-master unified RGB daemon (user session)
 After=default.target
+# Starting the daemon brings the tray back when a graphical session is up.
+# The daemon process itself stays GUI-free.
+Wants=rgb-master-tray.service
 
 [Service]
 Type=simple

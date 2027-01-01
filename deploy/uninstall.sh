@@ -31,7 +31,9 @@ CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 PREFIX_DIR="${PREFIX:-$HOME/.local}"
 
+systemctl --user disable --now rgb-master-tray.service >/dev/null 2>&1 || true
 systemctl --user disable --now rgb-master.service >/dev/null 2>&1 || true
+rm -f "$CONFIG_HOME/systemd/user/rgb-master-tray.service"
 rm -f "$CONFIG_HOME/systemd/user/rgb-master.service"
 rm -f "$CONFIG_HOME/autostart/rgb-master-ui.desktop"
 rm -f "$DATA_HOME/applications/rgb-master.desktop"
@@ -44,6 +46,6 @@ rm -f "$DATA_HOME/icons/hicolor/scalable/apps/rgb-master.svg"
 rm -f "$PREFIX_DIR/bin/rgb-masterd" "$PREFIX_DIR/bin/rgb-master" "$PREFIX_DIR/bin/rgb-master-ui"
 systemctl --user daemon-reload >/dev/null 2>&1 || true
 
-echo "Removed rgb-master user service, tray autostart, and binaries."
+echo "Removed rgb-master user service, tray service, and binaries."
 echo "Profiles in $CONFIG_HOME/rgb-master were preserved."
 echo "System hooks remain until: sudo $0"
