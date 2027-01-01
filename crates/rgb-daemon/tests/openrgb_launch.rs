@@ -1,11 +1,12 @@
 use rgb_daemon::openrgb_launch::{
     cmdline_is_openrgb_runtime, cmdline_is_openrgb_server, cmdline_looks_like_openrgb,
     launch_openrgb, openrgb_listening, should_restart_managed_launch, stop_managed_openrgb,
-    OPENRGB_READY_GRACE,
+    wait_for_openrgb_launch_slot, OPENRGB_READY_GRACE, OPENRGB_STOP_GRACE,
 };
 use std::fs;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -49,7 +50,8 @@ fn appimage_runtime_is_not_counted_as_a_second_server() {
 fn live_launch_is_never_restarted_before_or_after_the_ready_grace() {
     assert!(!should_restart_managed_launch(true, false, false));
     assert!(!should_restart_managed_launch(true, true, false));
-    assert!(!should_restart_managed_launch(false, false, false));
+    // A dead launch retries as soon as the port is free, without waiting out the grace.
+    assert!(should_restart_managed_launch(false, false, false));
     assert!(should_restart_managed_launch(false, true, false));
     assert!(!should_restart_managed_launch(false, true, true));
     assert!(OPENRGB_READY_GRACE >= Duration::from_secs(90));
@@ -131,4 +133,125 @@ exit 0
     );
     assert!(listening, "fake server should bind after 20s");
     assert_eq!(launches, 1, "delayed bind must not trigger a second launch");
+}
+
+#[test]
+fn dying_previous_server_holds_port_then_launch_once() {
+    assert!(OPENRGB_STOP_GRACE >= Duration::from_secs(10));
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let holder = dir.path().join("hold_port.py");
+    fs::write(
+        &holder,
+        format!(
+            r#"#!/usr/bin/env python3
+import socket, time
+sock = socket.socket()
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+sock.bind(("127.0.0.1", {port}))
+sock.listen(1)
+time.sleep(2)
+"#
+        ),
+    )
+    .unwrap();
+
+    let launches = dir.path().join("launches");
+    let appimage = dir.path().join("OpenRGB_fake.AppImage");
+    fs::write(
+        &appimage,
+        format!(
+            r#"#!/bin/sh
+port={port}
+for arg in "$@"; do
+  :
+done
+child=0
+for arg in "$@"; do
+  if [ "$child" = 1 ]; then
+    port="$arg"
+    child=0
+  fi
+  if [ "$arg" = "--server-port" ]; then
+    child=1
+  fi
+done
+echo launch >> "{launches}"
+python3 - "$port" <<'PY'
+import socket, sys, time
+port = int(sys.argv[1])
+sock = socket.socket()
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    sock.bind(("127.0.0.1", port))
+except OSError:
+    print("Could not bind network socket. Is port already being used?", file=sys.stderr)
+    sys.exit(1)
+sock.listen(1)
+time.sleep(30)
+PY
+"#,
+            launches = launches.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&appimage).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&appimage, perms).unwrap();
+
+    let mut holder_child = std::process::Command::new("python3")
+        .arg(&holder)
+        .spawn()
+        .unwrap();
+    let listen_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < listen_deadline && !openrgb_listening("127.0.0.1", port) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        openrgb_listening("127.0.0.1", port),
+        "previous server should still hold the SDK port"
+    );
+
+    let cancel = AtomicBool::new(false);
+    let waited = wait_for_openrgb_launch_slot(port, &appimage, Duration::from_millis(400), &cancel);
+    assert!(
+        !waited,
+        "must not treat a still-bound port as a free launch slot"
+    );
+    assert!(
+        !launches.exists(),
+        "must not launch while the previous server still holds the port"
+    );
+
+    let slot_free = wait_for_openrgb_launch_slot(port, &appimage, Duration::from_secs(5), &cancel);
+    let _ = holder_child.wait();
+    assert!(
+        slot_free,
+        "launch slot should free after the previous server exits"
+    );
+    assert!(!openrgb_listening("127.0.0.1", port));
+
+    let mut managed = launch_openrgb(&appimage, port).expect("launch after port freed");
+    let ready_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < ready_deadline && !openrgb_listening("127.0.0.1", port) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let listening = openrgb_listening("127.0.0.1", port);
+    let launch_count = fs::read_to_string(&launches)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    stop_managed_openrgb(&mut managed);
+    assert!(
+        listening,
+        "replacement OpenRGB should bind after the port is free"
+    );
+    assert_eq!(
+        launch_count, 1,
+        "dying previous server must produce exactly one launch"
+    );
 }
