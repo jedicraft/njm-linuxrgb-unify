@@ -42,6 +42,7 @@ pub struct DaemonRuntime {
     generations: BTreeMap<String, u64>,
     pending_generation: BTreeMap<String, u64>,
     settle_generation: BTreeMap<String, u64>,
+    settle_devices: Vec<String>,
 }
 
 impl DaemonRuntime {
@@ -75,6 +76,7 @@ impl DaemonRuntime {
             generations: BTreeMap::new(),
             pending_generation: BTreeMap::new(),
             settle_generation: BTreeMap::new(),
+            settle_devices: Vec::new(),
         }
     }
 
@@ -123,6 +125,13 @@ impl DaemonRuntime {
                 .map(|setting| setting.fallback_effect())
         });
         let reactive = effect.filter(|effect| effect.is_reactive());
+        let previous = self.keyboard.snapshot().effect;
+        if previous != reactive {
+            match &reactive {
+                Some(effect) => info!(?effect, "keyboard reactive effect requested"),
+                None => info!("keyboard reactive effect cleared"),
+            }
+        }
         self.keyboard.set_desired(reactive, self.brightness);
     }
 
@@ -211,12 +220,24 @@ impl DaemonRuntime {
             devices = settings.len(),
             "applying queued lighting writes"
         );
+        let hardware: Vec<DeviceSetting> = settings
+            .iter()
+            .filter(|setting| {
+                !(setting.backend == BackendKind::G512 && setting.fallback_effect().is_reactive())
+            })
+            .cloned()
+            .collect();
         set_verify_writes(false);
-        let _ = self.engine.apply_settings(&settings);
+        rgb_lianli::set_persist_writes(false);
+        if !hardware.is_empty() {
+            let _ = self.engine.apply_settings(&hardware);
+        }
+        rgb_lianli::set_persist_writes(true);
         set_verify_writes(true);
         self.last_preview = Some(Instant::now());
         self.preview_needs_verify = true;
         self.settle_generation = self.generations.clone();
+        self.settle_devices = settings.iter().map(|setting| setting.id.clone()).collect();
     }
 
     pub fn verify_preview_if_settled(&mut self) {
@@ -239,11 +260,39 @@ impl DaemonRuntime {
             return;
         }
         if let Some(live) = self.live.clone() {
-            info!(source = "preview-settle", "re-applying live lighting state");
+            let settings: Vec<DeviceSetting> = live
+                .devices
+                .values()
+                .filter(|setting| {
+                    self.settle_devices.iter().any(|id| {
+                        id == &setting.id
+                            || setting
+                                .match_by
+                                .serial
+                                .as_deref()
+                                .is_some_and(|serial| id.contains(serial))
+                    })
+                })
+                .filter(|setting| {
+                    !(setting.backend == BackendKind::G512
+                        && setting.fallback_effect().is_reactive())
+                })
+                .cloned()
+                .collect();
+            info!(
+                source = "preview-settle",
+                devices = settings.len(),
+                "re-applying changed lighting state"
+            );
             set_verify_writes(true);
-            let _ = self.apply_live_profile(&live);
+            rgb_lianli::set_persist_writes(true);
+            if !settings.is_empty() {
+                let _ = self.engine.apply_settings(&settings);
+            }
+            self.sync_keyboard_hub();
         }
         self.preview_needs_verify = false;
+        self.settle_devices.clear();
     }
 
     pub fn handle(&mut self, request: DaemonRequest) -> DaemonResponse {
@@ -369,6 +418,7 @@ impl DaemonRuntime {
                 Ok(report) => DaemonResponse::ok(report),
                 Err(err) => DaemonResponse::error(err.to_string()),
             },
+            DaemonRequest::KeyboardStats => DaemonResponse::ok(self.keyboard.snapshot().status),
         }
     }
 
@@ -394,6 +444,7 @@ impl DaemonRuntime {
                 backend_status("lianli", lianli),
                 backend_status("g512", g512),
             ],
+            keyboard_loop: self.keyboard.snapshot().status,
         }
     }
 
@@ -648,6 +699,7 @@ impl DaemonRuntime {
             keyboard,
             keyboard_layout,
             generations,
+            keyboard_loop: self.keyboard.snapshot().status,
         }
     }
 

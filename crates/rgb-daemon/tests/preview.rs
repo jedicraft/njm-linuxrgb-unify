@@ -412,6 +412,11 @@ color = { r = 90, g = 35, b = 120 }
         live.contains("echo-press"),
         "daemon must report Echo press as the live keyboard effect, got {live}"
     );
+    let stats = request(&socket, r#"{"method":"keyboard-stats"}"#);
+    assert!(
+        stats.contains("\"status\":\"ok\""),
+        "keyboard-stats must be available after Echo press, got {stats}"
+    );
 }
 
 #[test]

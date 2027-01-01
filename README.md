@@ -108,6 +108,13 @@ The daemon frame loop targets 16 ms (~62 fps). Software render cost on this tree
 
 `sudo ./deploy/install.sh --hooks` installs a udev rule that grants the active seat user read access to the G512/G513 keyboard event node only (`TAG+="uaccess"`). Users are not added to the `input` group.
 
+Cycle and Breathing run on the keyboard. Echo press and Ripple first switch keys and logo back to native Static, then write per-key frames. The daemon logs loop start/stop, the hidraw and evdev paths, and frames written each second. To capture those counters on hardware:
+
+```bash
+rgb-master keyboard-test
+journalctl --user -u rgb-master -n 80 --no-pager
+```
+
 ## Install
 
 Run as your desktop user. Paths come from `$HOME`, `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, and `$XDG_RUNTIME_DIR`.
@@ -119,7 +126,7 @@ sudo ./deploy/install.sh --hooks
 
 That enables a systemd **user** service, starts the daemon, installs an XDG autostart entry for the tray, and adds a launcher item. The daemon launches OpenRGB headless (`--server`) with your OpenRGB config directory and never starts a second instance if OpenRGB is already running. The saved default profile is applied at start, after resume, and on hotplug.
 
-`--hooks` installs the hidraw hotplug rule, the G512/G513 input `uaccess` rule, and the systemd-sleep resume hook so they talk to the user-session socket under `/run/user/<uid>/rgb-master.sock`.
+`--hooks` installs the hidraw hotplug rule, the G512/G513 input `uaccess` rule, and the systemd-sleep resume hook so they talk to the user-session socket under `/run/user/<uid>/rgb-master.sock`. It does not install `rgb-master`, `rgb-masterd`, or `rgb-master-ui` into `/usr/local/bin`. Those binaries stay in the desktop user's prefix, and `--hooks` removes stale `/usr/local/bin/rgb-master*` copies left by earlier installers.
 
 The installer does **not** disable existing OpenRGB autostart or `g810-led` services. After rgb-master is working, opt in with:
 

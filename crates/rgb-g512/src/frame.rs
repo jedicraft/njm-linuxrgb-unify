@@ -43,15 +43,25 @@ impl<T: HidTransport> FrameWriter<T> {
         &mut self.transport
     }
 
-    /// Apply a full base layer, including logo via the native static path.
+    /// Leave onboard Cycle/Breathing, then paint a full per-key base layer.
+    ///
+    /// Hardware modes keep running on the keyboard MCU. Per-key `0x12` packets
+    /// are ignored until keys and logo are switched back to native Static.
     pub fn apply_base(
         &mut self,
         keys: &BTreeMap<KeyAddr, Rgb>,
         logo: Rgb,
     ) -> crate::error::Result<usize> {
+        let exit = [
+            native_effect_packet(NativeEffect::Static, EffectPart::Keys, logo, 0).to_vec(),
+            native_effect_packet(NativeEffect::Static, EffectPart::Logo, logo, 0).to_vec(),
+            commit_packet().to_vec(),
+        ];
+        self.transport.write_reports_fast(&exit)?;
         self.last.clear();
         self.logo = None;
-        self.push_frame(keys, Some(logo))
+        let painted = self.push_frame(keys, Some(logo))?;
+        Ok(exit.len() + painted)
     }
 
     /// Write changed keys. Returns the number of HID reports sent, including commit.

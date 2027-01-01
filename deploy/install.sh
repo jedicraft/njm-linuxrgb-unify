@@ -171,18 +171,25 @@ run_cutover() {
   done
 }
 
+remove_stale_system_binaries() {
+  SYSTEM_PREFIX="${SYSTEM_PREFIX:-/usr/local}"
+  for name in rgb-masterd rgb-master rgb-master-ui; do
+    path="$SYSTEM_PREFIX/bin/$name"
+    if [ -e "$path" ]; then
+      rm -f "$path"
+      echo "Removed stale $path"
+    fi
+  done
+}
+
 install_hooks() {
   if [ "$(id -u)" -ne 0 ]; then
     echo "install.sh --hooks must run as root" >&2
     exit 1
   fi
   SYSTEM_PREFIX="${SYSTEM_PREFIX:-/usr/local}"
-  install -d "$SYSTEM_PREFIX/bin" "$SYSTEM_PREFIX/lib/rgb-master"
-  if [ -x "$ROOT/target/release/rgb-master" ]; then
-    install -m 0755 "$ROOT/target/release/rgb-masterd" "$SYSTEM_PREFIX/bin/rgb-masterd"
-    install -m 0755 "$ROOT/target/release/rgb-master" "$SYSTEM_PREFIX/bin/rgb-master"
-    install -m 0755 "$ROOT/target/release/rgb-master-ui" "$SYSTEM_PREFIX/bin/rgb-master-ui"
-  fi
+  install -d "$SYSTEM_PREFIX/lib/rgb-master"
+  remove_stale_system_binaries
   install -m 0755 "$ROOT/deploy/rgb-master-hotplug.sh" "$SYSTEM_PREFIX/lib/rgb-master/hotplug"
   install -d /usr/lib/systemd/system-sleep
   install -m 0755 "$ROOT/deploy/rgb-master-sleep.sh" /usr/lib/systemd/system-sleep/rgb-master
@@ -199,8 +206,38 @@ install_hooks() {
     systemctl disable --now rgb-master.service rgb-master-resume.service >/dev/null 2>&1 || true
   fi
   echo "Installed udev hotplug rule, G512 input uaccess rule, and resume hook for user-session daemons."
+  echo "User binaries stay in the desktop user's prefix; --hooks does not install /usr/local/bin copies."
   echo "The input rule grants the active seat user read access to the G512/G513 event node only."
   echo "Users are not added to the input group. Replug the keyboard or log out/in if the node is not yet readable."
+}
+
+install_icons() {
+  DATA_HOME="$1"
+  for size in 32 48 64 128 256; do
+    src="$ROOT/deploy/icons/hicolor/${size}x${size}/apps/rgb-master.png"
+    if [ -f "$src" ]; then
+      install -d "$DATA_HOME/icons/hicolor/${size}x${size}/apps"
+      install -m 0644 "$src" "$DATA_HOME/icons/hicolor/${size}x${size}/apps/rgb-master.png"
+    fi
+  done
+  if [ -f "$ROOT/deploy/icons/hicolor/scalable/apps/rgb-master.svg" ]; then
+    install -d "$DATA_HOME/icons/hicolor/scalable/apps"
+    install -m 0644 "$ROOT/deploy/icons/hicolor/scalable/apps/rgb-master.svg" \
+      "$DATA_HOME/icons/hicolor/scalable/apps/rgb-master.svg"
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f "$DATA_HOME/icons/hicolor" >/dev/null 2>&1 || true
+  fi
+}
+
+warn_if_shadowed() {
+  BINDIR="$1"
+  for name in rgb-masterd rgb-master rgb-master-ui; do
+    found="$(command -v "$name" 2>/dev/null || true)"
+    if [ -n "$found" ] && [ "$found" != "$BINDIR/$name" ]; then
+      echo "warning: $found is earlier in PATH than $BINDIR/$name and will shadow the user install" >&2
+    fi
+  done
 }
 
 install_user() {
@@ -256,9 +293,8 @@ install_user() {
   sed -e "s|@BINDIR@|$BINDIR|g" \
       "$ROOT/deploy/rgb-master-ui-autostart.desktop" > "$CONFIG_HOME/autostart/rgb-master-ui.desktop"
 
-  if [ -f "$ROOT/deploy/rgb-master.png" ]; then
-    install -m 0644 "$ROOT/deploy/rgb-master.png" "$DATA_HOME/icons/hicolor/32x32/apps/rgb-master.png"
-  fi
+  install_icons "$DATA_HOME"
+  warn_if_shadowed "$BINDIR"
 
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload || true

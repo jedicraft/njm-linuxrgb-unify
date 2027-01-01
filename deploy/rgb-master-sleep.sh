@@ -4,16 +4,6 @@
 
 case "$1" in
   post)
-    BIN="${RGB_MASTER_BIN:-}"
-    if [ -z "$BIN" ]; then
-      if [ -x /usr/local/bin/rgb-master ]; then
-        BIN=/usr/local/bin/rgb-master
-      elif command -v rgb-master >/dev/null 2>&1; then
-        BIN="$(command -v rgb-master)"
-      else
-        exit 0
-      fi
-    fi
     for sock in /run/user/*/rgb-master.sock /run/rgb-master/rgb-master.sock; do
       [ -S "$sock" ] || continue
       runtime_dir="$(dirname "$sock")"
@@ -22,6 +12,12 @@ case "$1" in
           uid="${runtime_dir#/run/user/}"
           user="$(getent passwd "$uid" | cut -d: -f1 || true)"
           [ -n "$user" ] || continue
+          home="$(getent passwd "$uid" | cut -d: -f6 || true)"
+          BIN="${RGB_MASTER_BIN:-}"
+          if [ -z "$BIN" ] && [ -n "$home" ] && [ -x "$home/.local/bin/rgb-master" ]; then
+            BIN="$home/.local/bin/rgb-master"
+          fi
+          [ -n "$BIN" ] && [ -x "$BIN" ] || continue
           if command -v runuser >/dev/null 2>&1; then
             runuser -u "$user" -- env "XDG_RUNTIME_DIR=$runtime_dir" "$BIN" --socket "$sock" reload >/dev/null 2>&1 || true
           else
@@ -29,6 +25,11 @@ case "$1" in
           fi
           ;;
         *)
+          BIN="${RGB_MASTER_BIN:-}"
+          if [ -z "$BIN" ] && command -v rgb-master >/dev/null 2>&1; then
+            BIN="$(command -v rgb-master)"
+          fi
+          [ -n "$BIN" ] && [ -x "$BIN" ] || continue
           "$BIN" --socket "$sock" reload >/dev/null 2>&1 || true
           ;;
       esac

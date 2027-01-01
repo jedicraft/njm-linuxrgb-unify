@@ -7,7 +7,19 @@ use rgb_core::effect::{DeviceSetting, Effect, LcdSetting};
 use rgb_core::{CoreError, Result};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{info, warn};
+
+static PERSIST_WRITES: AtomicBool = AtomicBool::new(true);
+
+/// Preview flushes update lighting without rewriting lianli config.json.
+pub fn set_persist_writes(enabled: bool) {
+    PERSIST_WRITES.store(enabled, Ordering::SeqCst);
+}
+
+fn persist_writes_enabled() -> bool {
+    PERSIST_WRITES.load(Ordering::SeqCst)
+}
 
 /// Controls Galahad II RGB + LCD through lianli-daemon native Unix socket IPC.
 ///
@@ -76,7 +88,9 @@ impl LianLiBackend {
             let rgb = self.apply_zone_effect(&device_id, *zone, effect, caps.as_ref())?;
             persisted.push((*zone, rgb));
         }
-        self.persist_rgb_zones(&device_id, &persisted)?;
+        if persist_writes_enabled() {
+            self.persist_rgb_zones(&device_id, &persisted)?;
+        }
         Ok(())
     }
 

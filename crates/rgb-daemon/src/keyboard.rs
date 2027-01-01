@@ -3,6 +3,7 @@
 use crate::evdev::{find_keyboard_event, EvdevKeyboard};
 use rgb_core::color::Rgb;
 use rgb_core::effect::Effect;
+use rgb_core::ipc::KeyboardLoopStatus;
 use rgb_g512::frame::FrameWriter;
 use rgb_g512::reactive::{base_from_effect, ReactiveConfig, ReactiveRenderer};
 use rgb_g512::transport::{find_keyboards, HidrawTransport};
@@ -21,6 +22,7 @@ pub struct KeyboardSnapshot {
     pub fps: f32,
     pub last_frame_ms: f32,
     pub reports_per_press: usize,
+    pub status: KeyboardLoopStatus,
 }
 
 #[derive(Clone, Default)]
@@ -50,6 +52,7 @@ impl KeyboardHub {
         state.desired = effect;
         state.brightness = brightness.max(1);
         state.snapshot.effect = state.desired.clone();
+        state.snapshot.status.effect = state.desired.as_ref().map(effect_label);
     }
 
     pub fn snapshot(&self) -> KeyboardSnapshot {
@@ -65,10 +68,20 @@ impl KeyboardHub {
     }
 }
 
+fn effect_label(effect: &Effect) -> String {
+    match effect {
+        Effect::EchoPress { .. } => "echo-press".into(),
+        Effect::Ripple { .. } => "ripple".into(),
+        other => format!("{other:?}"),
+    }
+}
+
 fn run_loop(hub: Arc<Mutex<HubState>>) {
     let started = Instant::now();
     let mut session: Option<Session> = None;
     let mut frames_in_window = 0u32;
+    let mut writes_in_window = 0u32;
+    let mut presses_in_window = 0u32;
     let mut window_start = Instant::now();
     loop {
         let (desired, brightness) = {
@@ -77,9 +90,19 @@ fn run_loop(hub: Arc<Mutex<HubState>>) {
         };
         let reactive = desired.as_ref().and_then(ReactiveConfig::from_effect);
         if reactive.is_none() {
-            if session.take().is_some() {
+            if let Some(stopped) = session.take() {
                 rgb_g512::set_reactive_owns_hid(false);
-                info!("reactive keyboard effect stopped; closed G512 input device");
+                info!(
+                    hidraw = %stopped.hidraw.display(),
+                    evdev = %stopped.input_path(),
+                    frames = stopped.frames,
+                    writes = stopped.writes,
+                    presses = stopped.presses,
+                    "reactive keyboard effect stopped; closed G512 input device"
+                );
+                let mut state = hub.lock().unwrap();
+                state.snapshot.status.running = false;
+                state.snapshot.fps = 0.0;
             }
             thread::sleep(Duration::from_millis(50));
             continue;
@@ -89,11 +112,26 @@ fn run_loop(hub: Arc<Mutex<HubState>>) {
             match Session::open(config.clone(), brightness) {
                 Ok(opened) => {
                     rgb_g512::set_reactive_owns_hid(true);
-                    info!("reactive keyboard effect started; opened G512 input device");
+                    info!(
+                        hidraw = %opened.hidraw.display(),
+                        evdev = %opened.input_path(),
+                        "reactive keyboard effect started; opened G512 input device"
+                    );
+                    let mut state = hub.lock().unwrap();
+                    state.snapshot.status.running = true;
+                    state.snapshot.status.hidraw = Some(opened.hidraw.display().to_string());
+                    state.snapshot.status.evdev = opened
+                        .input
+                        .as_ref()
+                        .map(|dev| dev.path().display().to_string());
+                    state.snapshot.status.last_error = opened.input_error.clone();
                     session = Some(opened);
                 }
                 Err(err) => {
                     warn!(error = %err, "could not start reactive keyboard session");
+                    let mut state = hub.lock().unwrap();
+                    state.snapshot.status.running = false;
+                    state.snapshot.status.last_error = Some(err);
                     thread::sleep(Duration::from_millis(500));
                     continue;
                 }
@@ -107,22 +145,61 @@ fn run_loop(hub: Arc<Mutex<HubState>>) {
         }
         let frame_start = Instant::now();
         let now_ms = started.elapsed().as_millis() as u64;
-        if let Err(err) = active.tick(now_ms) {
-            warn!(error = %err, "reactive keyboard frame failed; will rediscover devices");
-            rgb_g512::set_reactive_owns_hid(false);
-            session = None;
-            thread::sleep(Duration::from_millis(200));
-            continue;
+        match active.tick(now_ms) {
+            Ok(tick) => {
+                frames_in_window += 1;
+                if tick.reports > 0 {
+                    writes_in_window += 1;
+                }
+                presses_in_window += tick.presses;
+            }
+            Err(err) => {
+                warn!(error = %err, "reactive keyboard frame failed; will rediscover devices");
+                rgb_g512::set_reactive_owns_hid(false);
+                let mut state = hub.lock().unwrap();
+                state.snapshot.status.running = false;
+                state.snapshot.status.last_error = Some(err);
+                session = None;
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            }
         }
-        frames_in_window += 1;
         if window_start.elapsed() >= Duration::from_secs(1) {
-            let fps = frames_in_window as f32 / window_start.elapsed().as_secs_f32();
+            let elapsed = window_start.elapsed().as_secs_f32();
+            let fps = frames_in_window as f32 / elapsed;
+            let writes_per_sec = writes_in_window as f32 / elapsed;
             let last_frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+            info!(
+                hidraw = %active.hidraw.display(),
+                evdev = %active.input_path(),
+                frames = frames_in_window,
+                writes = writes_in_window,
+                presses = presses_in_window,
+                fps,
+                writes_per_sec,
+                "reactive keyboard frames written"
+            );
             let mut state = hub.lock().unwrap();
             state.snapshot.fps = fps;
             state.snapshot.last_frame_ms = last_frame_ms;
             state.snapshot.reports_per_press = active.last_reports;
+            state.snapshot.status.running = true;
+            state.snapshot.status.hidraw = Some(active.hidraw.display().to_string());
+            state.snapshot.status.evdev = active
+                .input
+                .as_ref()
+                .map(|dev| dev.path().display().to_string());
+            state.snapshot.status.fps = fps;
+            state.snapshot.status.frames = active.frames;
+            state.snapshot.status.writes = active.writes;
+            state.snapshot.status.presses = active.presses;
+            state.snapshot.status.frames_last_second = frames_in_window;
+            state.snapshot.status.writes_last_second = writes_in_window;
+            state.snapshot.status.presses_last_second = presses_in_window;
+            state.snapshot.status.last_error = active.input_error.clone();
             frames_in_window = 0;
+            writes_in_window = 0;
+            presses_in_window = 0;
             window_start = Instant::now();
         }
         let spent = frame_start.elapsed();
@@ -132,14 +209,23 @@ fn run_loop(hub: Arc<Mutex<HubState>>) {
     }
 }
 
+struct TickResult {
+    reports: usize,
+    presses: u32,
+}
+
 struct Session {
     writer: FrameWriter<HidrawTransport>,
     input: Option<EvdevKeyboard>,
+    input_error: Option<String>,
     renderer: ReactiveRenderer,
     config: ReactiveConfig,
     brightness: u8,
     last_reports: usize,
     hidraw: std::path::PathBuf,
+    frames: u64,
+    writes: u64,
+    presses: u64,
 }
 
 impl Session {
@@ -152,23 +238,46 @@ impl Session {
         if let Some(warning) = conflict_warning(&first.hidraw) {
             warn!("{warning}");
         }
+        info!(path = %first.hidraw.display(), "opening G512 LED hidraw node");
         let transport = HidrawTransport::open(&first.hidraw).map_err(|e| e.to_string())?;
         let mut writer = FrameWriter::new(transport);
         let scaled = scale_config(&config, brightness);
         let renderer = ReactiveRenderer::new(scaled.clone(), 1);
         let base = renderer.render(0);
-        writer
+        let reports = writer
             .apply_base(&base, scaled.fill)
             .map_err(|e| e.to_string())?;
-        let input = open_input()?;
+        info!(
+            path = %first.hidraw.display(),
+            reports,
+            "exited onboard keyboard effect and wrote reactive base layer"
+        );
+        let (input, input_error) = match open_input() {
+            Ok(Some(dev)) => {
+                info!(path = %dev.path().display(), "opened G512 evdev node");
+                (Some(dev), None)
+            }
+            Ok(None) => {
+                warn!("G512 evdev node not found");
+                (None, Some("G512 evdev node not found".into()))
+            }
+            Err(err) => {
+                warn!(error = %err, "could not open G512 evdev node");
+                (None, Some(err))
+            }
+        };
         Ok(Self {
             writer,
             input,
+            input_error,
             renderer,
             config,
             brightness,
-            last_reports: 0,
+            last_reports: reports,
             hidraw: first.hidraw,
+            frames: 1,
+            writes: 1,
+            presses: 0,
         })
     }
 
@@ -191,33 +300,58 @@ impl Session {
         let _ = self.writer.apply_base(&base, scaled.fill);
     }
 
-    fn tick(&mut self, now_ms: u64) -> Result<(), String> {
+    fn input_path(&self) -> String {
+        self.input
+            .as_ref()
+            .map(|dev| dev.path().display().to_string())
+            .unwrap_or_else(|| "none".into())
+    }
+
+    fn tick(&mut self, now_ms: u64) -> Result<TickResult, String> {
         if self.input.is_none() {
-            self.input = open_input()?;
-        }
-        if let Some(input) = self.input.as_mut() {
-            match input.poll_presses() {
-                Ok(presses) => {
-                    for addr in presses {
-                        self.renderer.press(addr, now_ms);
-                    }
+            match open_input() {
+                Ok(Some(dev)) => {
+                    info!(path = %dev.path().display(), "opened G512 evdev node");
+                    self.input = Some(dev);
+                    self.input_error = None;
                 }
-                Err(_) => {
-                    self.input = None;
+                Ok(None) => {
+                    self.input_error = Some("G512 evdev node not found".into());
+                }
+                Err(err) => {
+                    self.input_error = Some(err);
                 }
             }
         }
+        let mut presses = 0u32;
+        if let Some(input) = self.input.as_mut() {
+            match input.poll_presses() {
+                Ok(found) => {
+                    presses = found.len() as u32;
+                    for addr in found {
+                        self.renderer.press(addr, now_ms);
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, path = %input.path().display(), "G512 evdev read failed");
+                    self.input = None;
+                    self.input_error = Some(err.to_string());
+                }
+            }
+        }
+        self.presses += u64::from(presses);
         self.renderer.prune(now_ms);
         let frame = self.renderer.render(now_ms);
         let reports = self
             .writer
             .push_frame(&frame, None)
             .map_err(|e| e.to_string())?;
+        self.frames += 1;
         if reports > 0 {
+            self.writes += 1;
             self.last_reports = reports;
         }
-        let _ = &self.hidraw;
-        Ok(())
+        Ok(TickResult { reports, presses })
     }
 }
 
@@ -226,7 +360,8 @@ fn open_input() -> Result<Option<EvdevKeyboard>, String> {
         Ok(Some(node)) => match EvdevKeyboard::open(&node.path) {
             Ok(dev) => Ok(Some(dev)),
             Err(err) => Err(format!(
-                "cannot read G512 input node (install udev uaccess rule): {err}"
+                "cannot read G512 input node {} (install udev uaccess rule): {err}",
+                node.path.display()
             )),
         },
         Ok(None) => Ok(None),

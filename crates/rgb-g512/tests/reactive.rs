@@ -88,9 +88,13 @@ fn mock_hid_sink_writes_only_changed_keys_and_idles() {
     let base = renderer.render(0);
     let first = writer.apply_base(&base, Rgb::new(10, 20, 30)).unwrap();
     assert!(
-        first > 1,
-        "base layer writes batched key packets plus commit"
+        first > 4,
+        "base layer exits onboard mode, then writes batched key packets plus commit"
     );
+    let reports = &writer.transport().reports;
+    assert_eq!(&reports[0][0..6], &[0x11, 0xff, 0x0d, 0x3c, 0x00, 0x01]);
+    assert_eq!(&reports[1][0..6], &[0x11, 0xff, 0x0d, 0x3c, 0x01, 0x01]);
+    assert_eq!(&reports[2][0..4], &[0x11, 0xff, 0x0c, 0x5a]);
 
     let idle = writer.push_frame(&renderer.render(0), None).unwrap();
     assert_eq!(idle, 0, "unchanged idle frames must not write");

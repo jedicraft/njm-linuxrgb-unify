@@ -443,6 +443,7 @@ mod tests {
                 g512_up: true,
                 device_count: 1,
                 backends: Vec::new(),
+                keyboard_loop: Default::default(),
             },
             devices: vec![device],
             profiles: vec!["default".into()],
@@ -451,6 +452,7 @@ mod tests {
             keyboard: None,
             keyboard_layout: Default::default(),
             generations: Default::default(),
+            keyboard_loop: Default::default(),
         }
     }
 
