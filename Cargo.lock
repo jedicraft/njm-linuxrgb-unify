@@ -2702,6 +2702,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rgb-coolercontrol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.26",
+ "toml",
+]
+
+[[package]]
 name = "rgb-core"
 version = "0.1.0"
 dependencies = [
@@ -2777,6 +2788,7 @@ dependencies = [
  "eframe",
  "image",
  "ksni",
+ "rgb-coolercontrol",
  "rgb-core",
  "rgb-daemon",
  "rgb-g512",

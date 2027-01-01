@@ -1,12 +1,21 @@
 use eframe::egui::{self, Color32, RichText};
 use rgb_core::color::Rgb;
 use rgb_core::ipc::DaemonRequest;
-use rgb_ui::{Client, UiModel, UiWorker};
+use rgb_ui::{draw_cooling, Client, CoolingView, CoolingWorker, UiModel, UiWorker};
 use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppTab {
+    Lighting,
+    Cooling,
+}
 
 pub struct MasterApp {
     worker: UiWorker,
     model: UiModel,
+    cooling: CoolingWorker,
+    cooling_view: CoolingView,
+    tab: AppTab,
     screenshot_window: Option<std::path::PathBuf>,
     screenshot_menu: Option<std::path::PathBuf>,
     frames: u32,
@@ -18,12 +27,16 @@ impl MasterApp {
         client: Client,
         screenshot_window: Option<std::path::PathBuf>,
         screenshot_menu: Option<std::path::PathBuf>,
+        tab: AppTab,
     ) -> Self {
         let mut model = UiModel::default();
         model.refresh(&client);
         Self {
             worker: UiWorker::spawn(client),
             model,
+            cooling: CoolingWorker::spawn(),
+            cooling_view: CoolingView::default(),
+            tab,
             screenshot_window,
             screenshot_menu,
             frames: 0,
@@ -61,7 +74,7 @@ impl eframe::App for MasterApp {
             }
         }
 
-        if self.frames > 8 {
+        if self.frames > 24 {
             if let Some(path) = self.screenshot_window.clone() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
                 if let Some(image) = ctx.input(|i| i.events.iter().find_map(screenshot_image)) {
@@ -91,6 +104,9 @@ impl MasterApp {
             ui.horizontal(|ui| {
                 ui.heading("rgb-master");
                 ui.separator();
+                ui.selectable_value(&mut self.tab, AppTab::Lighting, "Lighting");
+                ui.selectable_value(&mut self.tab, AppTab::Cooling, "Cooling");
+                ui.separator();
                 if self.model.connected {
                     ui.label(RichText::new("daemon connected").color(Color32::LIGHT_GREEN));
                 } else {
@@ -100,6 +116,9 @@ impl MasterApp {
                     ui.label(format!("profile: {profile}"));
                 }
             });
+            if self.tab == AppTab::Cooling {
+                return;
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label("Sync all");
                 let mut color = rgb_to_color32(self.model.sync_color);
@@ -174,6 +193,13 @@ impl MasterApp {
                 ui.colored_label(Color32::LIGHT_RED, err);
             }
         });
+
+        if self.tab == AppTab::Cooling {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                draw_cooling(ui, &self.cooling, &mut self.cooling_view);
+            });
+            return;
+        }
 
         egui::SidePanel::left("devices")
             .resizable(true)

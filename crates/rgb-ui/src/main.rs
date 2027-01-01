@@ -36,6 +36,9 @@ struct Args {
     /// Write a screenshot of the tray menu preview and exit.
     #[arg(long)]
     screenshot_menu: Option<PathBuf>,
+    /// Open the Cooling tab.
+    #[arg(long, default_value_t = false)]
+    cooling: bool,
 }
 
 fn main() -> eframe::Result<()> {
@@ -61,17 +64,22 @@ fn main() -> eframe::Result<()> {
 
     if screenshot {
         let client = Client::new(socket);
-        return run_window(client, args.screenshot_window, args.screenshot_menu);
+        return run_window(
+            client,
+            args.screenshot_window,
+            args.screenshot_menu,
+            args.cooling,
+        );
     }
 
     if args.window {
-        return run_window_process(socket);
+        return run_window_process(socket, args.cooling);
     }
 
     run_tray_process(socket, args.socket)
 }
 
-fn run_window_process(socket: PathBuf) -> eframe::Result<()> {
+fn run_window_process(socket: PathBuf, cooling: bool) -> eframe::Result<()> {
     let _lock = match try_acquire_window_lock() {
         Ok(Some(lock)) => lock,
         Ok(None) => {
@@ -86,7 +94,7 @@ fn run_window_process(socket: PathBuf) -> eframe::Result<()> {
     // Keep the control window out of KDE/X11 session restore.
     std::env::remove_var("SESSION_MANAGER");
     tracing::info!("control window open");
-    let result = run_window(Client::new(socket), None, None);
+    let result = run_window(Client::new(socket), None, None, cooling);
     tracing::info!("control window close");
     result
 }
@@ -96,7 +104,7 @@ fn run_tray_process(socket: PathBuf, socket_arg: Option<PathBuf>) -> eframe::Res
         Ok(Some(lock)) => lock,
         Ok(None) => {
             tracing::info!("rgb-master tray already running; opening the control window");
-            return run_window_process(socket);
+            return run_window_process(socket, false);
         }
         Err(err) => {
             tracing::warn!(error = %err, "could not acquire tray lock");
@@ -164,6 +172,7 @@ fn run_window(
     client: Client,
     screenshot_window: Option<PathBuf>,
     screenshot_menu: Option<PathBuf>,
+    cooling: bool,
 ) -> eframe::Result<()> {
     let (icon_w, icon_h, icon_rgba) = crate::icon::rgba_icon_sized(64);
     let icon = egui::IconData {
@@ -205,6 +214,11 @@ fn run_window(
                 client,
                 screenshot_window,
                 screenshot_menu,
+                if cooling {
+                    app::AppTab::Cooling
+                } else {
+                    app::AppTab::Lighting
+                },
             )))
         }),
     )
