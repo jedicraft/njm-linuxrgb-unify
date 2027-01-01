@@ -1,5 +1,5 @@
 use rgb_core::color::Rgb;
-use rgb_g512::frame::{delta_report_count, FrameWriter};
+use rgb_g512::frame::{delta_report_count, FrameWriter, WritePacer, MAX_REACTIVE_WRITES_PER_SEC};
 use rgb_g512::layout::def_by_name;
 use rgb_g512::reactive::{ReactiveConfig, ReactiveKind, ReactiveRenderer};
 use rgb_g512::transport::RecordingTransport;
@@ -195,4 +195,27 @@ fn report_software_and_protocol_frame_budget() {
     assert_eq!(press_reports, 2);
     assert_eq!(idle, 0);
     assert!(echo_us < 1000.0 && ripple_us < 1000.0);
+}
+
+#[test]
+fn write_pacer_coalesces_and_caps_reactive_hid_writes() {
+    let mut pacer = WritePacer::new(MAX_REACTIVE_WRITES_PER_SEC);
+    let start = Instant::now();
+    let mut writes = 0u32;
+    // 62 fade frames in one second, matching the old 16 ms loop.
+    for step in 0..62 {
+        pacer.note_change();
+        let now = start + std::time::Duration::from_millis(step * 16);
+        if pacer.take_ready(now) {
+            writes += 1;
+        }
+    }
+    assert!(
+        writes <= MAX_REACTIVE_WRITES_PER_SEC,
+        "write cap exceeded: {writes}"
+    );
+    assert!(writes >= 14, "cap should still allow a visible fade, got {writes}");
+
+    let mut idle = WritePacer::new(MAX_REACTIVE_WRITES_PER_SEC);
+    assert!(!idle.take_ready(start));
 }

@@ -152,7 +152,10 @@ fn responding_same_binary_is_raised() {
     assert!(replied);
     let reply = send_command(
         &sock,
-        &WindowCommand::Raise { token: None },
+        &WindowCommand::Raise {
+            token: None,
+            cooling: false,
+        },
         Duration::from_secs(1),
     )
     .unwrap();

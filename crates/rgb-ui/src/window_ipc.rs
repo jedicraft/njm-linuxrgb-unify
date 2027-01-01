@@ -20,10 +20,14 @@ pub enum WindowCommand {
     Raise {
         #[serde(default)]
         token: Option<String>,
+        #[serde(default)]
+        cooling: bool,
     },
     Open {
         #[serde(default)]
         token: Option<String>,
+        #[serde(default)]
+        cooling: bool,
     },
 }
 
@@ -151,9 +155,15 @@ pub fn ping_socket(socket: &Path, timeout: Duration) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RaisePayload {
+    pub token: Option<String>,
+    pub cooling: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct RaiseRequest {
-    inner: Arc<Mutex<Option<Option<String>>>>,
+    inner: Arc<Mutex<Option<RaisePayload>>>,
 }
 
 impl RaiseRequest {
@@ -161,11 +171,11 @@ impl RaiseRequest {
         Self::default()
     }
 
-    pub fn request(&self, token: Option<String>) {
-        *self.inner.lock().unwrap() = Some(token);
+    pub fn request(&self, token: Option<String>, cooling: bool) {
+        *self.inner.lock().unwrap() = Some(RaisePayload { token, cooling });
     }
 
-    pub fn take(&self) -> Option<Option<String>> {
+    pub fn take(&self) -> Option<RaisePayload> {
         self.inner.lock().unwrap().take()
     }
 }
@@ -181,8 +191,8 @@ impl ControlServer {
                 ok: true,
                 message: "pong".into(),
             },
-            WindowCommand::Raise { token } | WindowCommand::Open { token } => {
-                raise.request(token);
+            WindowCommand::Raise { token, cooling } | WindowCommand::Open { token, cooling } => {
+                raise.request(token, cooling);
                 WindowReply {
                     ok: true,
                     message: "raised".into(),
@@ -191,14 +201,14 @@ impl ControlServer {
         })
     }
 
-    pub fn spawn_tray(open: Arc<dyn Fn(Option<String>) + Send + Sync>) -> std::io::Result<Self> {
+    pub fn spawn_tray(open: Arc<dyn Fn(Option<String>, bool) + Send + Sync>) -> std::io::Result<Self> {
         spawn_server(tray_socket_path(), move |command| match command {
             WindowCommand::Ping => WindowReply {
                 ok: true,
                 message: "pong".into(),
             },
-            WindowCommand::Open { token } | WindowCommand::Raise { token } => {
-                open(token);
+            WindowCommand::Open { token, cooling } | WindowCommand::Raise { token, cooling } => {
+                open(token, cooling);
                 WindowReply {
                     ok: true,
                     message: "opening".into(),
@@ -263,10 +273,14 @@ where
 
 /// Ask a running window to raise. Returns true when it acknowledged.
 pub fn raise_running_window(token: Option<String>, timeout: Duration) -> bool {
+    raise_running_window_tab(token, false, timeout)
+}
+
+pub fn raise_running_window_tab(token: Option<String>, cooling: bool, timeout: Duration) -> bool {
     matches!(
         send_command(
             &window_socket_path(),
-            &WindowCommand::Raise { token },
+            &WindowCommand::Raise { token, cooling },
             timeout
         ),
         Ok(reply) if reply.ok
@@ -274,8 +288,16 @@ pub fn raise_running_window(token: Option<String>, timeout: Duration) -> bool {
 }
 
 pub fn request_tray_open(token: Option<String>, timeout: Duration) -> bool {
+    request_tray_open_tab(token, false, timeout)
+}
+
+pub fn request_tray_open_tab(token: Option<String>, cooling: bool, timeout: Duration) -> bool {
     matches!(
-        send_command(&tray_socket_path(), &WindowCommand::Open { token }, timeout),
+        send_command(
+            &tray_socket_path(),
+            &WindowCommand::Open { token, cooling },
+            timeout
+        ),
         Ok(reply) if reply.ok
     )
 }

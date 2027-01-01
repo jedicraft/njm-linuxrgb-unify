@@ -47,12 +47,15 @@ impl MasterApp {
         }
     }
 
-    fn raise_window(&self, ctx: &egui::Context) {
-        let Some(token) = self.raise.take() else {
+    fn raise_window(&mut self, ctx: &egui::Context) {
+        let Some(request) = self.raise.take() else {
             return;
         };
-        if let Some(token) = token {
+        if let Some(token) = request.token {
             std::env::set_var("XDG_ACTIVATION_TOKEN", token);
+        }
+        if request.cooling {
+            self.tab = AppTab::Cooling;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -84,7 +87,6 @@ impl eframe::App for MasterApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             self.draw_menu_preview(ctx);
         } else {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             self.draw_window(ctx);
             self.visible_frames = self.visible_frames.saturating_add(1);
             // wgpu can present a black first frame until the compositor maps
@@ -124,8 +126,8 @@ impl MasterApp {
             ui.horizontal(|ui| {
                 ui.heading("rgb-master");
                 ui.separator();
-                ui.selectable_value(&mut self.tab, AppTab::Lighting, "Lighting");
-                ui.selectable_value(&mut self.tab, AppTab::Cooling, "Cooling");
+                tab_button(ui, &mut self.tab, AppTab::Lighting, "Lighting");
+                tab_button(ui, &mut self.tab, AppTab::Cooling, "Cooling");
                 ui.separator();
                 if self.model.connected {
                     ui.label(RichText::new("daemon connected").color(Color32::LIGHT_GREEN));
@@ -588,6 +590,24 @@ impl MasterApp {
             ui.label("Open window");
             ui.label("Quit UI");
         });
+    }
+}
+
+fn tab_button(ui: &mut egui::Ui, current: &mut AppTab, tab: AppTab, label: &str) {
+    let selected = *current == tab;
+    let fill = if selected {
+        Color32::from_rgb(40, 90, 150)
+    } else {
+        Color32::from_rgb(48, 48, 54)
+    };
+    let response = ui.add(
+        egui::Button::new(RichText::new(label).size(16.0).color(Color32::WHITE))
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.5_f32, Color32::from_rgb(180, 180, 190)))
+            .min_size(egui::vec2(96.0, 28.0)),
+    );
+    if response.clicked() {
+        *current = tab;
     }
 }
 

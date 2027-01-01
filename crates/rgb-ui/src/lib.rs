@@ -20,6 +20,7 @@ pub use lifecycle::{
 pub use model::{DeviceView, UiModel};
 pub use window_ipc::{
     decide_existing_window, inspect_window_holder, raise_running_window, replace_window_holder,
-    request_tray_open, ControlServer, ExistingWindowDecision, RaiseRequest,
+    raise_running_window_tab, request_tray_open, request_tray_open_tab, ControlServer,
+    ExistingWindowDecision, RaiseRequest,
 };
 pub use worker::UiWorker;

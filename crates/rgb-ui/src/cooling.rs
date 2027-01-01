@@ -1,4 +1,4 @@
-use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use rgb_coolercontrol::{
     ChannelLive, ChannelMode, CoolingSession, CoolingSnapshot, SessionPhase, TempSource,
     DEFAULT_PASSWORD_HINT,
@@ -22,6 +22,7 @@ pub struct CoolingView {
     pub temp_source: Option<TempSource>,
     pub dragging: Option<usize>,
     pub synced_selection: Option<usize>,
+    pub password_focus_requested: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +49,7 @@ impl Default for CoolingView {
             temp_source: None,
             dragging: None,
             synced_selection: None,
+            password_focus_requested: false,
         }
     }
 }
@@ -237,13 +239,41 @@ pub fn draw_cooling(ui: &mut egui::Ui, worker: &CoolingWorker, view: &mut Coolin
         }
         SessionPhase::NeedsPassword { reason } => {
             ui.label(reason);
+            ui.add_space(8.0);
+            ui.label(RichText::new("CoolerControl password").size(16.0).strong());
             ui.horizontal(|ui| {
-                ui.label("CoolerControl password");
-                ui.add(egui::TextEdit::singleline(&mut view.password).password(true));
-                if ui.button("Connect").clicked() && !view.password.is_empty() {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut view.password)
+                        .password(true)
+                        .hint_text("Type the CoolerControl password")
+                        .desired_width(280.0)
+                        .id(egui::Id::new("coolercontrol-password")),
+                );
+                if !view.password_focus_requested {
+                    response.request_focus();
+                    view.password_focus_requested = true;
+                }
+                let connect = ui.add_enabled(
+                    !view.password.is_empty(),
+                    egui::Button::new("Connect").min_size(egui::vec2(96.0, 28.0)),
+                );
+                if connect.clicked()
+                    || (response.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && !view.password.is_empty())
+                {
                     worker.login(view.password.clone());
                 }
             });
+            if view.password.is_empty() {
+                ui.small("The password is hidden as you type. Nothing is stored except an access token.");
+            } else {
+                ui.small(format!(
+                    "{} character{} entered",
+                    view.password.len(),
+                    if view.password.len() == 1 { "" } else { "s" }
+                ));
+            }
             ui.small(format!(
                 "The default CoolerControl password is {DEFAULT_PASSWORD_HINT}. rgb-master stores only an access token."
             ));

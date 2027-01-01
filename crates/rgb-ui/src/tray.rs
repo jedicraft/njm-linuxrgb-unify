@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 pub struct TrayFlags {
     pub open_window: AtomicBool,
     activation_token: Mutex<Option<String>>,
+    pub open_cooling: AtomicBool,
 }
 
 impl TrayFlags {
@@ -16,15 +17,21 @@ impl TrayFlags {
         Arc::new(Self {
             open_window: AtomicBool::new(false),
             activation_token: Mutex::new(None),
+            open_cooling: AtomicBool::new(false),
         })
     }
 
     pub fn request_open(&self) {
-        self.request_open_with_token(tray_activation_token());
+        self.request_open_with_token(tray_activation_token(), false);
     }
 
-    pub fn request_open_with_token(&self, token: Option<String>) {
+    pub fn request_open_cooling(&self) {
+        self.request_open_with_token(tray_activation_token(), true);
+    }
+
+    pub fn request_open_with_token(&self, token: Option<String>, cooling: bool) {
         *self.activation_token.lock().unwrap() = token;
+        self.open_cooling.store(cooling, Ordering::SeqCst);
         self.open_window.store(true, Ordering::SeqCst);
     }
 
@@ -171,6 +178,16 @@ impl ksni::Tray for MasterTray {
                 label: "Open window".into(),
                 activate: Box::new(|this: &mut Self| {
                     this.flags.request_open();
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
+            StandardItem {
+                label: "Open Cooling".into(),
+                activate: Box::new(|this: &mut Self| {
+                    this.flags.request_open_cooling();
                 }),
                 ..Default::default()
             }

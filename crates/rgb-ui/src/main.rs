@@ -7,7 +7,7 @@ use clap::Parser;
 use eframe::egui;
 use rgb_core::ipc::resolve_socket_path;
 use rgb_ui::{
-    inspect_window_holder, raise_running_window, replace_window_holder, request_tray_open,
+    inspect_window_holder, raise_running_window_tab, replace_window_holder, request_tray_open_tab,
     tray_instance_running, try_acquire_tray_lock, try_acquire_window_lock, window_instance_running,
     Client, ControlServer, ExistingWindowDecision, RaiseRequest,
 };
@@ -92,7 +92,7 @@ fn main() -> eframe::Result<()> {
 fn run_window_or_delegate(socket: PathBuf, cooling: bool) -> eframe::Result<()> {
     if tray_instance_running() {
         let token = activation_token();
-        if request_tray_open(token, Duration::from_secs(1)) {
+        if request_tray_open_tab(token, cooling, Duration::from_secs(1)) {
             tracing::info!("delegated --window to the running tray");
             return Ok(());
         }
@@ -105,7 +105,7 @@ fn run_window_process(socket: PathBuf, cooling: bool) -> eframe::Result<()> {
     let _lock = match try_acquire_window_lock() {
         Ok(Some(lock)) => lock,
         Ok(None) => {
-            if raise_or_replace_existing(None) {
+            if raise_or_replace_existing(None, cooling) {
                 return Ok(());
             }
             match try_acquire_window_lock() {
@@ -162,8 +162,8 @@ fn run_tray_process(socket: PathBuf, socket_arg: Option<PathBuf>) -> eframe::Res
     let snapshot = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), 100u8, true, false)));
     spawn_tray(client, flags.clone(), snapshot);
     let open_flags = flags.clone();
-    let _tray_server = match ControlServer::spawn_tray(Arc::new(move |token| {
-        open_flags.request_open_with_token(token);
+    let _tray_server = match ControlServer::spawn_tray(Arc::new(move |token, cooling| {
+        open_flags.request_open_with_token(token, cooling);
     })) {
         Ok(server) => server,
         Err(err) => {
@@ -178,7 +178,8 @@ fn run_tray_process(socket: PathBuf, socket_arg: Option<PathBuf>) -> eframe::Res
         reap_window_child(&mut window_child);
         if flags.open_window.swap(false, Ordering::SeqCst) {
             let token = flags.take_token();
-            open_or_raise_from_tray(&mut window_child, socket_arg.as_ref(), token);
+            let cooling = flags.open_cooling.load(Ordering::SeqCst);
+            open_or_raise_from_tray(&mut window_child, socket_arg.as_ref(), token, cooling);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -191,15 +192,16 @@ fn open_or_raise_from_tray(
     window_child: &mut Option<Child>,
     socket: Option<&PathBuf>,
     token: Option<String>,
+    cooling: bool,
 ) {
     if window_child_running(window_child) || window_instance_running() {
-        if raise_or_replace_existing(token.clone()) {
+        if raise_or_replace_existing(token.clone(), cooling) {
             tracing::info!("raised the existing control window");
             return;
         }
         reap_window_child(window_child);
     }
-    match spawn_window_child(socket, token) {
+    match spawn_window_child(socket, token, cooling) {
         Ok(child) => {
             tracing::info!(pid = child.id(), "spawned control window");
             *window_child = Some(child);
@@ -208,17 +210,17 @@ fn open_or_raise_from_tray(
     }
 }
 
-fn raise_or_replace_existing(token: Option<String>) -> bool {
+fn raise_or_replace_existing(token: Option<String>, cooling: bool) -> bool {
     let current = match std::env::current_exe() {
         Ok(path) => path,
         Err(_) => return false,
     };
     let Some((pid, decision)) = inspect_window_holder(&current) else {
-        return raise_running_window(token, Duration::from_secs(1));
+        return raise_running_window_tab(token, cooling, Duration::from_secs(1));
     };
     match decision {
         ExistingWindowDecision::Raise => {
-            if raise_running_window(token, Duration::from_secs(1)) {
+            if raise_running_window_tab(token, cooling, Duration::from_secs(1)) {
                 true
             } else {
                 tracing::warn!(pid, "window holder did not raise; replacing it");
@@ -251,12 +253,20 @@ fn reap_unusable_window() {
     }
 }
 
-fn spawn_window_child(socket: Option<&PathBuf>, token: Option<String>) -> std::io::Result<Child> {
+fn spawn_window_child(
+    socket: Option<&PathBuf>,
+    token: Option<String>,
+    cooling: bool,
+) -> std::io::Result<Child> {
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
     command
         .arg("--window")
-        .arg("--from-tray")
+        .arg("--from-tray");
+    if cooling {
+        command.arg("--cooling");
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())

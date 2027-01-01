@@ -4,7 +4,7 @@ use crate::evdev::{find_keyboard_event, EvdevKeyboard};
 use rgb_core::color::Rgb;
 use rgb_core::effect::Effect;
 use rgb_core::ipc::KeyboardLoopStatus;
-use rgb_g512::frame::FrameWriter;
+use rgb_g512::frame::{FrameWriter, WritePacer, MAX_REACTIVE_WRITES_PER_SEC};
 use rgb_g512::reactive::{base_from_effect, ReactiveConfig, ReactiveRenderer};
 use rgb_g512::transport::{find_keyboards, HidrawTransport};
 use rgb_g512::{conflict_warning, KeyAddr};
@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 const FRAME_MS: u64 = 16;
 
@@ -185,7 +185,7 @@ fn run_loop(hub: Arc<Mutex<HubState>>) {
             let fps = frames_in_window as f32 / elapsed;
             let writes_per_sec = writes_in_window as f32 / elapsed;
             let last_frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
-            info!(
+            debug!(
                 hidraw = %active.hidraw.display(),
                 evdev = %active.input_path(),
                 frames = frames_in_window,
@@ -242,6 +242,9 @@ struct Session {
     frames: u64,
     writes: u64,
     presses: u64,
+    pacer: WritePacer,
+    pending: Option<BTreeMap<KeyAddr, Rgb>>,
+    last_sent: BTreeMap<KeyAddr, Rgb>,
 }
 
 impl Session {
@@ -263,6 +266,7 @@ impl Session {
         let reports = writer
             .apply_base(&base, scaled.fill)
             .map_err(|e| e.to_string())?;
+        let last_sent = base;
         info!(
             path = %first.hidraw.display(),
             reports,
@@ -294,6 +298,9 @@ impl Session {
             frames: 1,
             writes: 1,
             presses: 0,
+            pacer: WritePacer::new(MAX_REACTIVE_WRITES_PER_SEC),
+            pending: None,
+            last_sent,
         })
     }
 
@@ -314,6 +321,9 @@ impl Session {
         self.renderer.set_config(scaled.clone());
         let base = self.renderer.render(0);
         let _ = self.writer.apply_base(&base, scaled.fill);
+        self.last_sent = base;
+        self.pending = None;
+        self.pacer = WritePacer::new(MAX_REACTIVE_WRITES_PER_SEC);
     }
 
     fn input_path(&self) -> String {
@@ -358,14 +368,24 @@ impl Session {
         self.presses += u64::from(presses);
         self.renderer.prune(now_ms);
         let frame = self.renderer.render(now_ms);
-        let reports = self
-            .writer
-            .push_frame(&frame, None)
-            .map_err(|e| e.to_string())?;
+        if frame != self.last_sent {
+            self.pending = Some(frame);
+            self.pacer.note_change();
+        }
         self.frames += 1;
-        if reports > 0 {
-            self.writes += 1;
-            self.last_reports = reports;
+        let mut reports = 0;
+        if self.pacer.take_ready(Instant::now()) {
+            if let Some(pending) = self.pending.take() {
+                reports = self
+                    .writer
+                    .push_frame(&pending, None)
+                    .map_err(|e| e.to_string())?;
+                self.last_sent = pending;
+                if reports > 0 {
+                    self.writes += 1;
+                    self.last_reports = reports;
+                }
+            }
         }
         Ok(TickResult { reports, presses })
     }
