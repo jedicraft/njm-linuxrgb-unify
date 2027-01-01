@@ -25,6 +25,8 @@ eframe = { version = "0.31.1", features = ["wgpu"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 ksni = "0.3.9"
 tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

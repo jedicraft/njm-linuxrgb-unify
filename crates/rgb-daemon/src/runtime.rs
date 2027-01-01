@@ -43,6 +43,8 @@ pub struct DaemonRuntime {
     pending_generation: BTreeMap<String, u64>,
     settle_generation: BTreeMap<String, u64>,
     settle_devices: Vec<String>,
+    persist_dirty: bool,
+    persist_after: Option<Instant>,
 }
 
 impl DaemonRuntime {
@@ -77,7 +79,64 @@ impl DaemonRuntime {
             pending_generation: BTreeMap::new(),
             settle_generation: BTreeMap::new(),
             settle_devices: Vec::new(),
+            persist_dirty: false,
+            persist_after: None,
         }
+    }
+
+    fn mark_live_dirty(&mut self) {
+        self.persist_dirty = true;
+        self.persist_after = Some(Instant::now() + std::time::Duration::from_millis(1500));
+    }
+
+    pub fn persist_live_if_due(&mut self) {
+        if !self.persist_dirty {
+            return;
+        }
+        if !self.pending.is_empty() || self.preview_needs_verify {
+            return;
+        }
+        let Some(after) = self.persist_after else {
+            return;
+        };
+        if Instant::now() < after {
+            return;
+        }
+        if let Err(err) = self.persist_live_now() {
+            warn!(error = %err, "failed to persist live state to the active profile");
+        }
+    }
+
+    pub fn persist_live_now(&mut self) -> rgb_core::Result<()> {
+        if !self.persist_dirty {
+            return Ok(());
+        }
+        let Some(live) = self.live.clone() else {
+            self.persist_dirty = false;
+            return Ok(());
+        };
+        let name = self
+            .active_profile
+            .clone()
+            .unwrap_or_else(|| self.config.default_profile.clone());
+        let mut stored = match self.store.load(&name) {
+            Ok(profile) => profile,
+            Err(_) => {
+                let mut profile = live;
+                profile.name = name;
+                self.store.save(&profile)?;
+                self.persist_dirty = false;
+                self.persist_after = None;
+                return Ok(());
+            }
+        };
+        stored.name = name;
+        merge_live_into_stored(&mut stored, &live);
+        let path = self.store.save(&stored)?;
+        info!(path = %path.display(), "persisted live state to active profile");
+        self.persist_dirty = false;
+        self.persist_after = None;
+        Ok(())
     }
 
     fn current_generation(&self, device_id: &str) -> u64 {
@@ -167,6 +226,9 @@ impl DaemonRuntime {
     }
 
     pub fn apply_named_profile(&mut self, name: &str) -> rgb_core::Result<rgb_core::ApplyReport> {
+        if let Err(err) = self.persist_live_now() {
+            warn!(error = %err, "failed to persist live state before applying another profile");
+        }
         let profile = self.store.load(name)?;
         info!(source = "apply-profile", profile = %name, "applying lighting write");
         let report = self.apply_live_profile(&profile)?;
@@ -179,6 +241,8 @@ impl DaemonRuntime {
             .filter(|kind| self.engine.backend_available(*kind))
             .collect();
         self.sync_keyboard_hub();
+        self.persist_dirty = false;
+        self.persist_after = None;
         Ok(report)
     }
 
@@ -743,8 +807,7 @@ impl DaemonRuntime {
             .values()
             .filter(|setting| setting.backend == BackendKind::G512)
             .collect();
-        g512
-            .iter()
+        g512.iter()
             .find(|setting| setting.fallback_effect().is_reactive())
             .or(g512.first())
             .map(|setting| (Some(setting.fallback_effect()), setting.keyboard.clone()))
@@ -1184,7 +1247,7 @@ impl DaemonRuntime {
         })
     }
 
-    fn remember_setting(&mut self, setting: DeviceSetting) {
+    fn remember_setting(&mut self, mut setting: DeviceSetting) {
         let profile = self.live.get_or_insert_with(|| Profile::new("live"));
         let existing_key = profile.devices.iter().find_map(|(key, existing)| {
             if same_live_device(key, existing, &setting) {
@@ -1193,11 +1256,53 @@ impl DaemonRuntime {
                 None
             }
         });
+        if let Some(key) = &existing_key {
+            if let Some(existing) = profile.devices.get(key) {
+                setting.id = existing.id.clone();
+                setting.match_by = existing.match_by.clone();
+                setting.backend = existing.backend;
+                if setting.name.is_none() {
+                    setting.name = existing.name.clone();
+                }
+                if setting.lcd.is_none() {
+                    setting.lcd = existing.lcd.clone();
+                }
+                if setting.keyboard.is_empty() && !existing.keyboard.is_empty() {
+                    setting.keyboard = existing.keyboard.clone();
+                }
+            }
+        }
         profile
             .devices
             .retain(|key, existing| !same_live_device(key, existing, &setting));
         let key = existing_key.unwrap_or_else(|| setting.id.clone());
         profile.devices.insert(key, setting);
+        self.mark_live_dirty();
+    }
+}
+
+fn merge_live_into_stored(stored: &mut Profile, live: &Profile) {
+    for (live_key, live_setting) in &live.devices {
+        let stored_key = stored.devices.iter().find_map(|(key, existing)| {
+            if same_live_device(key, existing, live_setting) {
+                Some(key.clone())
+            } else {
+                None
+            }
+        });
+        let Some(stored_key) = stored_key else {
+            if !stored.devices.contains_key(live_key) {
+                stored
+                    .devices
+                    .insert(live_key.clone(), live_setting.clone());
+            }
+            continue;
+        };
+        if let Some(existing) = stored.devices.get_mut(&stored_key) {
+            existing.effect = live_setting.effect.clone();
+            existing.zones = live_setting.zones.clone();
+            existing.keyboard = live_setting.keyboard.clone();
+        }
     }
 }
 
@@ -1529,6 +1634,7 @@ pub async fn preview_loop(runtime: Arc<Mutex<DaemonRuntime>>) {
             let mut rt = runtime.lock().await;
             rt.flush_preview();
             rt.verify_preview_if_settled();
+            rt.persist_live_if_due();
         }
         tokio::time::sleep(std::time::Duration::from_millis(33)).await;
     }

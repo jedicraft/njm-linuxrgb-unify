@@ -166,12 +166,19 @@ pub fn launch_openrgb(binary: &Path, port: u16) -> anyhow::Result<Child> {
 }
 
 pub fn wait_for_openrgb(host: &str, port: u16, timeout: Duration) -> bool {
+    wait_for_openrgb_backoff(host, port, timeout)
+}
+
+/// Retry the SDK port with exponential backoff until `timeout`.
+pub fn wait_for_openrgb_backoff(host: &str, port: u16, timeout: Duration) -> bool {
     let start = std::time::Instant::now();
+    let mut delay = Duration::from_millis(100);
     while start.elapsed() < timeout {
         if openrgb_listening(host, port) {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(400));
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_secs(1));
     }
     warn!(host, port, "OpenRGB SDK did not become ready");
     false

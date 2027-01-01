@@ -47,8 +47,7 @@ impl ProfileStore {
         self.ensure_dir()?;
         profile.validate()?;
         let path = self.root.join(format!("{}.toml", profile.name));
-        let encoded = toml::to_string_pretty(profile)?;
-        fs::write(&path, encoded)?;
+        save_profile_file(&path, profile)?;
         Ok(path)
     }
 
@@ -89,9 +88,21 @@ pub fn save_profile_file(path: &Path, profile: &Profile) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("json") => fs::write(path, serde_json::to_string_pretty(profile)?)?,
-        _ => fs::write(path, toml::to_string_pretty(profile)?)?,
-    }
+    let encoded = match path.extension().and_then(|e| e.to_str()) {
+        Some("json") => serde_json::to_string_pretty(profile)?,
+        _ => toml::to_string_pretty(profile)?,
+    };
+    atomic_write(path, encoded.as_bytes())
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("toml")
+    ));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)?;
     Ok(())
 }

@@ -4,6 +4,7 @@ use rgb_daemon::ipc_server;
 use rgb_daemon::openrgb_discover::{resolve_openrgb, ResolveContext};
 use rgb_daemon::openrgb_launch::{
     gui_without_sdk_reason, launch_openrgb, openrgb_listening, wait_for_openrgb,
+    wait_for_openrgb_backoff,
 };
 use rgb_daemon::runtime::{load_startup_profile, preview_loop, watch_backends, DaemonRuntime};
 use std::path::PathBuf;
@@ -84,9 +85,36 @@ async fn main() -> anyhow::Result<()> {
 
     if !args.no_apply {
         let apply_runtime = runtime.clone();
+        let host = config.openrgb_host.clone();
+        let port = config.openrgb_port;
+        let retry_secs = config.startup_retry_secs;
+        let manage_openrgb = config.manage_openrgb;
         tokio::spawn(async move {
             // Give backends a brief chance to appear, but never block the socket.
             tokio::time::sleep(Duration::from_millis(200)).await;
+            let listening = {
+                let host = host.clone();
+                tokio::task::spawn_blocking(move || openrgb_listening(&host, port))
+                    .await
+                    .unwrap_or(false)
+            };
+            if !listening && manage_openrgb && retry_secs > 0 {
+                info!(
+                    host = %host,
+                    port,
+                    retry_secs,
+                    "waiting for OpenRGB SDK before first apply"
+                );
+                let wait_host = host.clone();
+                let ready = tokio::task::spawn_blocking(move || {
+                    wait_for_openrgb_backoff(&wait_host, port, Duration::from_secs(retry_secs))
+                })
+                .await
+                .unwrap_or(false);
+                if ready {
+                    info!(host = %host, port, "OpenRGB SDK is ready");
+                }
+            }
             let mut rt = apply_runtime.lock().await;
             load_startup_profile(&mut rt);
         });
@@ -102,6 +130,10 @@ async fn main() -> anyhow::Result<()> {
         _ = preview => {}
         _ = tokio::signal::ctrl_c() => {
             info!("shutting down rgb-masterd");
+            let mut rt = runtime.lock().await;
+            if let Err(err) = rt.persist_live_now() {
+                warn!(error = %err, "failed to persist live state on shutdown");
+            }
         }
     }
 

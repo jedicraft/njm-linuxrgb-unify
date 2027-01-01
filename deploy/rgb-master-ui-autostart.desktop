@@ -8,3 +8,4 @@ Terminal=false
 Categories=Settings;HardwareSettings;
 X-GNOME-Autostart-enabled=true
 StartupNotify=false
+StartupWMClass=rgb-master

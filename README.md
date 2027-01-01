@@ -65,7 +65,9 @@ cargo run -p rgb-ui -- --socket /tmp/rgb-master.sock --window
 
 CLI commands: `status`, `devices`, `apply <profile>`, `set-color <device> <#RRGGBB>`, `import-lianli`, `import-openrgb`, `reload`, `smoke`.
 
-The UI polls `state` on the control socket. Live color and mode changes apply immediately. **Save profile** writes TOML under the daemon profile directory.
+The UI polls `state` on the control socket. Live color and mode changes apply immediately and, after a short settle, persist to the active profile. **Save profile** writes a new named TOML under the daemon profile directory.
+
+Closing the control window hides it. The tray icon stays. **Quit UI** in the tray menu exits the UI process. The daemon keeps running either way.
 
 ## Keyboard (G512/G513)
 
@@ -162,3 +164,5 @@ Workspace tests cover:
 - Engine single-owner dispatch and partial-failure resilience
 - OpenRGB auto-discovery precedence, AppImage selection, and `/tmp/.mount_OpenRG*` rejection
 - UI client driving `rgb-masterd` against a mock OpenRGB dummy device
+- Echo-press live state persisting across a daemon restart
+- Tray close-vs-quit policy (window X hides; Quit UI exits)

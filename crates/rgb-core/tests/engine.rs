@@ -224,6 +224,10 @@ fn profile_toml_and_json_round_trip() {
     let loaded_json = load_profile_file(&json_path).unwrap();
     assert_eq!(loaded_json.devices["g512"].backend, BackendKind::G512);
     assert!(path.exists());
+    assert!(
+        !dir.path().join("default.toml.tmp").exists(),
+        "atomic save must rename the temp file into place"
+    );
 }
 
 #[test]

@@ -7,3 +7,4 @@ Icon=rgb-master
 Terminal=false
 Categories=Settings;HardwareSettings;
 StartupNotify=false
+StartupWMClass=rgb-master

@@ -1,4 +1,5 @@
 use crate::icon::argb_icon;
+use eframe::egui;
 use ksni::menu::{MenuItem, StandardItem, SubMenu};
 use ksni::TrayMethods;
 use rgb_ui::Client;
@@ -8,6 +9,7 @@ use std::sync::{Arc, Mutex};
 pub struct TrayFlags {
     pub open_window: AtomicBool,
     pub quit: AtomicBool,
+    ctx: Mutex<Option<egui::Context>>,
 }
 
 impl TrayFlags {
@@ -15,7 +17,28 @@ impl TrayFlags {
         Arc::new(Self {
             open_window: AtomicBool::new(false),
             quit: AtomicBool::new(false),
+            ctx: Mutex::new(None),
         })
+    }
+
+    pub fn attach_ctx(&self, ctx: &egui::Context) {
+        *self.ctx.lock().unwrap() = Some(ctx.clone());
+    }
+
+    fn wake(&self) {
+        if let Some(ctx) = self.ctx.lock().unwrap().as_ref() {
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn request_open(&self) {
+        self.open_window.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+
+    pub fn request_quit(&self) {
+        self.quit.store(true, Ordering::SeqCst);
+        self.wake();
     }
 }
 
@@ -41,7 +64,7 @@ impl ksni::Tray for MasterTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.flags.open_window.store(true, Ordering::SeqCst);
+        self.flags.request_open();
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -123,7 +146,7 @@ impl ksni::Tray for MasterTray {
             StandardItem {
                 label: "Open window".into(),
                 activate: Box::new(|this: &mut Self| {
-                    this.flags.open_window.store(true, Ordering::SeqCst);
+                    this.flags.request_open();
                 }),
                 ..Default::default()
             }
@@ -133,7 +156,7 @@ impl ksni::Tray for MasterTray {
             StandardItem {
                 label: "Quit UI".into(),
                 activate: Box::new(|this: &mut Self| {
-                    this.flags.quit.store(true, Ordering::SeqCst);
+                    this.flags.request_quit();
                 }),
                 ..Default::default()
             }
@@ -183,11 +206,7 @@ pub fn spawn_tray(
                 if let Ok(state) = client.state() {
                     {
                         let mut slot = snapshot.lock().unwrap();
-                        *slot = (
-                            state.profiles.clone(),
-                            state.brightness,
-                            state.lighting_on,
-                        );
+                        *slot = (state.profiles.clone(), state.brightness, state.lighting_on);
                     }
                     handle
                         .update(|tray: &mut MasterTray| {
