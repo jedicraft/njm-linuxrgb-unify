@@ -8,6 +8,15 @@ use std::time::{Duration, Instant};
 /// Byte sink for HID reports. Tests use an in-memory recorder.
 pub trait HidTransport: Send {
     fn write_report(&mut self, report: &[u8]) -> Result<()>;
+
+    /// Write a batch of reports. Hardware implementations skip the per-packet
+    /// reply wait so reactive frames can stay in the 30–60 fps range.
+    fn write_reports_fast(&mut self, reports: &[Vec<u8>]) -> Result<()> {
+        for report in reports {
+            self.write_report(report)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -69,6 +78,27 @@ impl HidTransport for HidrawTransport {
         self.file.flush()?;
         self.drain_reply();
         Ok(())
+    }
+
+    fn write_reports_fast(&mut self, reports: &[Vec<u8>]) -> Result<()> {
+        for report in reports {
+            self.file.write_all(report)?;
+        }
+        self.file.flush()?;
+        self.drain_reply_fast();
+        Ok(())
+    }
+}
+
+impl HidrawTransport {
+    fn drain_reply_fast(&mut self) {
+        let mut buf = [0u8; 64];
+        loop {
+            match self.file.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => continue,
+            }
+        }
     }
 }
 
@@ -147,13 +177,9 @@ fn inspect_hidraw(devnode: &Path, sys: &Path) -> Option<KeyboardDevice> {
 /// parents so `idVendor` is read from the USB device, not from `/sys/class`.
 pub fn resolve_device_dir(sys_hidraw: &Path) -> Option<PathBuf> {
     let device = sys_hidraw.join("device");
-    fs::canonicalize(&device).ok().or_else(|| {
-        if device.exists() {
-            Some(device)
-        } else {
-            None
-        }
-    })
+    fs::canonicalize(&device)
+        .ok()
+        .or_else(|| if device.exists() { Some(device) } else { None })
 }
 
 fn read_vid_pid(start: &Path) -> Option<(u16, u16)> {

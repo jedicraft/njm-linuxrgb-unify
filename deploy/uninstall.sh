@@ -16,6 +16,7 @@ if [ "$(id -u)" -eq 0 ]; then
   rm -f /etc/systemd/system/rgb-master-resume.service
   rm -f /usr/lib/systemd/system-sleep/rgb-master
   rm -f /etc/udev/rules.d/99-rgb-master-hotplug.rules
+  rm -f /etc/udev/rules.d/99-rgb-master-input.rules
   rm -f /usr/local/bin/rgb-masterd /usr/local/bin/rgb-master /usr/local/bin/rgb-master-ui
   rm -f /usr/local/lib/rgb-master/hotplug
   systemctl daemon-reload >/dev/null 2>&1 || true

@@ -458,6 +458,9 @@ fn map_effect(effect: &Effect, caps: Option<&RgbDeviceCapabilities>) -> Result<R
         Effect::Direct { fill, .. } => {
             RgbEffect::static_color(fill.unwrap_or(Rgb::DEFAULT_PURPLE).as_array())
         }
+        Effect::EchoPress { fill, .. } | Effect::Ripple { fill, .. } => {
+            RgbEffect::static_color(fill.unwrap_or(Rgb::DEFAULT_PURPLE).as_array())
+        }
         Effect::Mode {
             name,
             color,

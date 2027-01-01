@@ -67,6 +67,47 @@ CLI commands: `status`, `devices`, `apply <profile>`, `set-color <device> <#RRGG
 
 The UI polls `state` on the control socket. Live color and mode changes apply immediately. **Save profile** writes TOML under the daemon profile directory.
 
+## Keyboard (G512/G513)
+
+The control window has a **Keyboard** section for the G512/G513: a clickable ANSI key grid, named groups (WASD, arrows, F-row, number row, and others), and an effect picker for Static, Echo press, and Ripple.
+
+- **Static** paints a solid color or a per-key layout.
+- **Echo press** lights the pressed key in a chosen color, then fades back to the base layer. Options: fade time, press color, optional random color.
+- **Ripple** draws a ring that spreads from the pressed key across the physical key grid.
+
+Per-key colors and named groups are stored in the profile TOML. Older profiles without a `[devices.g512.keyboard]` section still load.
+
+Example:
+
+```toml
+[devices.g512.effect]
+type = "echo-press"
+fade_ms = 700
+press_color = { r = 255, g = 255, b = 0 }
+random_color = false
+fill = { r = 90, g = 35, b = 120 }
+
+[devices.g512.keyboard.keys]
+w = { r = 0, g = 180, b = 255 }
+
+[devices.g512.keyboard.groups]
+wasd = ["w", "a", "s", "d"]
+```
+
+### Privacy
+
+Wayland does not provide global key events, so reactive effects read the G512/G513 evdev node (`/dev/input/event*`). The daemon:
+
+- discovers that node by USB VID/PID through sysfs (no hardcoded event numbers)
+- opens the input device **only while** Echo press or Ripple is active
+- never grabs the device (`EVIOCGRAB` stays off), so typing is unaffected
+- never logs, stores, buffers, or transmits key codes
+- maps a press to an LED id, renders, and drops the event
+
+The daemon frame loop targets 16 ms (~62 fps). Software render cost on this tree is about 8 µs for echo press and 68 µs for ripple. An echo-press frame writes one 14-key packet plus commit (2 HID reports). USB full-speed polling is typically 1 ms per report, so that frame has about 2 ms of bus time and idle frames write nothing. The older per-packet 20 ms reply wait is skipped on the reactive path.
+
+`sudo ./deploy/install.sh --hooks` installs a udev rule that grants the active seat user read access to the G512/G513 keyboard event node only (`TAG+="uaccess"`). Users are not added to the `input` group.
+
 ## Install
 
 Run as your desktop user. Paths come from `$HOME`, `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, and `$XDG_RUNTIME_DIR`.
@@ -78,15 +119,18 @@ sudo ./deploy/install.sh --hooks
 
 That enables a systemd **user** service, starts the daemon, installs an XDG autostart entry for the tray, and adds a launcher item. The daemon launches OpenRGB headless (`--server`) with your OpenRGB config directory and never starts a second instance if OpenRGB is already running. The saved default profile is applied at start, after resume, and on hotplug.
 
-`--hooks` installs the udev rule and the systemd-sleep resume hook so they talk to the user-session socket under `/run/user/<uid>/rgb-master.sock`.
+`--hooks` installs the hidraw hotplug rule, the G512/G513 input `uaccess` rule, and the systemd-sleep resume hook so they talk to the user-session socket under `/run/user/<uid>/rgb-master.sock`.
 
 The installer does **not** disable existing OpenRGB autostart or `g810-led` services. After rgb-master is working, opt in with:
 
 ```bash
 ./deploy/install.sh --cutover
+sudo ./deploy/install.sh --cutover
 ```
 
-`--cutover` prints every autostart file and unit it will disable, then disables them.
+`--cutover` prints every autostart file, systemd unit, and udev hook it will disable, including `g810-led.service` and `g810-led-reboot.service`, then disables them. System units and udev rules need root.
+
+If another process still writes the keyboard LED interface, `rgb-masterd` logs a best-effort warning.
 
 Uninstall:
 
@@ -104,6 +148,9 @@ Workspace tests cover:
 - OpenRGB SDK v5 packet framing against a mock TCP server
 - Lian Li JSON IPC framing against a mock Unix socket
 - G512 HID report encoding for Static, Off, Breathing, Cycle, and per-key Direct
+- G512 typed key map (HID usage / Linux key code / LED id), ANSI layout, and named groups
+- Echo-press and ripple renderers (time-stepped, deterministic) and minimal per-frame HID writes
+- G512 evdev discovery against a fake sysfs tree
 - Profile TOML/JSON round-trip and Lian Li `config.json` import
 - Engine single-owner dispatch and partial-failure resilience
 - OpenRGB auto-discovery precedence, AppImage selection, and `/tmp/.mount_OpenRG*` rejection

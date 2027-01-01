@@ -25,6 +25,12 @@ pub struct UiModel {
     pub brightness: u8,
     pub lighting_on: bool,
     pub save_name: String,
+    pub keyboard_effect: String,
+    pub fade_ms: u32,
+    pub press_color: Rgb,
+    pub random_color: bool,
+    pub key_colors: BTreeMap<String, Rgb>,
+    pub selected_keys: Vec<String>,
     pending_colors: BTreeMap<String, Rgb>,
     pending_modes: BTreeMap<String, String>,
     pending_sync_color: Option<Rgb>,
@@ -45,6 +51,12 @@ impl Default for UiModel {
             brightness: 100,
             lighting_on: true,
             save_name: "default".into(),
+            keyboard_effect: "static".into(),
+            fade_ms: 700,
+            press_color: Rgb::new(255, 255, 0),
+            random_color: false,
+            key_colors: BTreeMap::new(),
+            selected_keys: Vec::new(),
             pending_colors: BTreeMap::new(),
             pending_modes: BTreeMap::new(),
             pending_sync_color: None,
@@ -119,6 +131,54 @@ impl UiModel {
             self.brightness = state.brightness;
         }
         self.lighting_on = state.lighting_on;
+        if let Some(effect) = &state.keyboard {
+            self.keyboard_effect = match effect {
+                rgb_core::Effect::EchoPress { .. } => "echo-press".into(),
+                rgb_core::Effect::Ripple { .. } => "ripple".into(),
+                rgb_core::Effect::Direct { .. } => "static".into(),
+                _ => "static".into(),
+            };
+            match effect {
+                rgb_core::Effect::EchoPress {
+                    fade_ms,
+                    press_color,
+                    random_color,
+                    colors,
+                    fill,
+                } => {
+                    self.fade_ms = *fade_ms;
+                    self.press_color = *press_color;
+                    self.random_color = *random_color;
+                    self.key_colors = colors.clone();
+                    if self.key_colors.is_empty() {
+                        self.key_colors = state.keyboard_layout.keys.clone();
+                    }
+                    let _ = fill;
+                }
+                rgb_core::Effect::Ripple {
+                    duration_ms,
+                    press_color,
+                    random_color,
+                    colors,
+                    ..
+                } => {
+                    self.fade_ms = *duration_ms;
+                    self.press_color = *press_color;
+                    self.random_color = *random_color;
+                    self.key_colors = colors.clone();
+                }
+                rgb_core::Effect::Direct { colors, .. } => {
+                    self.key_colors = colors.clone();
+                }
+                _ => {
+                    if !state.keyboard_layout.keys.is_empty() {
+                        self.key_colors = state.keyboard_layout.keys.clone();
+                    }
+                }
+            }
+        } else if !state.keyboard_layout.keys.is_empty() {
+            self.key_colors = state.keyboard_layout.keys.clone();
+        }
         if let Some(pending) = self.pending_sync_color {
             if state
                 .devices
@@ -286,6 +346,8 @@ mod tests {
             profiles: vec!["default".into()],
             brightness: 100,
             lighting_on: true,
+            keyboard: None,
+            keyboard_layout: Default::default(),
         }
     }
 

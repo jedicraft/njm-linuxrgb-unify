@@ -2770,6 +2770,7 @@ dependencies = [
  "ksni",
  "rgb-core",
  "rgb-daemon",
+ "rgb-g512",
  "rgb-openrgb",
  "serde",
  "serde_json",

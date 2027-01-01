@@ -99,6 +99,7 @@ pub fn snapshot_to_profile(
                 zones,
                 effect: Some(effect),
                 lcd: None,
+                keyboard: Default::default(),
             },
         );
     }

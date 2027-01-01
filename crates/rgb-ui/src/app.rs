@@ -303,9 +303,167 @@ impl MasterApp {
                     }
                 });
             }
+            if view.device.backend == rgb_core::BackendKind::G512 {
+                ui.separator();
+                self.draw_keyboard(ui, &view);
+            }
             ui.separator();
             ui.small("Live preview is applied immediately. Save profile writes TOML under the daemon profile directory.");
         });
+    }
+
+    fn draw_keyboard(&mut self, ui: &mut egui::Ui, view: &rgb_ui::DeviceView) {
+        ui.heading("Keyboard");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Effect");
+            for (id, label) in [
+                ("static", "Static"),
+                ("echo-press", "Echo press"),
+                ("ripple", "Ripple"),
+            ] {
+                if ui
+                    .selectable_label(self.model.keyboard_effect == id, label)
+                    .clicked()
+                {
+                    self.model.keyboard_effect = id.into();
+                    self.preview_keyboard(view);
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Press color");
+            let mut press = rgb_to_color32(self.model.press_color);
+            if ui.color_edit_button_srgba(&mut press).changed() {
+                self.model.press_color = color32_to_rgb(press);
+                self.preview_keyboard(view);
+            }
+            ui.label("Fade / duration");
+            let mut fade = self.model.fade_ms as f32;
+            if ui
+                .add(egui::Slider::new(&mut fade, 150.0..=2500.0).suffix(" ms"))
+                .changed()
+            {
+                self.model.fade_ms = fade as u32;
+                self.preview_keyboard(view);
+            }
+            if ui
+                .checkbox(&mut self.model.random_color, "Random color")
+                .changed()
+            {
+                self.preview_keyboard(view);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Groups");
+            for name in [
+                "wasd",
+                "arrows",
+                "f_row",
+                "number_row",
+                "modifiers",
+                "numpad",
+                "navigation",
+                "indicators",
+                "logo",
+            ] {
+                if ui.button(name).clicked() {
+                    if let Some(keys) = rgb_g512::builtin_groups().get(name) {
+                        self.model.selected_keys = keys.clone();
+                    }
+                }
+            }
+            if ui.button("Clear selection").clicked() {
+                self.model.selected_keys.clear();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Selected keys");
+            let mut color = rgb_to_color32(view.color);
+            if ui.color_edit_button_srgba(&mut color).changed() {
+                let rgb = color32_to_rgb(color);
+                for key in self.model.selected_keys.clone() {
+                    self.model.key_colors.insert(key, rgb);
+                }
+                self.preview_keyboard(view);
+            }
+            ui.label(format!("{} selected", self.model.selected_keys.len()));
+        });
+        egui::ScrollArea::both().max_height(260.0).show(ui, |ui| {
+            let origin = ui.cursor().min;
+            let unit = 28.0;
+            let height = 7.2 * unit;
+            let width = 23.0 * unit;
+            ui.allocate_space(egui::vec2(width, height));
+            for key in rgb_g512::all_defs() {
+                let selected = self.model.selected_keys.iter().any(|name| name == key.name);
+                let fill = self
+                    .model
+                    .key_colors
+                    .get(key.name)
+                    .copied()
+                    .unwrap_or(view.color);
+                let rect = egui::Rect::from_min_size(
+                    origin + egui::vec2(key.x * unit, (key.y + 1.0) * unit),
+                    egui::vec2((key.w * unit) - 2.0, unit - 3.0),
+                );
+                let response = ui.put(
+                    rect,
+                    egui::Button::new(key.label)
+                        .fill(rgb_to_color32(fill))
+                        .stroke(if selected {
+                            egui::Stroke::new(2.0_f32, Color32::WHITE)
+                        } else {
+                            egui::Stroke::new(1.0_f32, Color32::from_gray(40))
+                        }),
+                );
+                if response.clicked() {
+                    if ui.input(|i| i.modifiers.shift) {
+                        if selected {
+                            self.model.selected_keys.retain(|name| name != key.name);
+                        } else {
+                            self.model.selected_keys.push(key.name.to_string());
+                        }
+                    } else {
+                        self.model.selected_keys = vec![key.name.to_string()];
+                    }
+                }
+            }
+        });
+        ui.small("Click a key to select it. Shift-click adds keys. Group buttons select WASD, arrows, F-row, and the number row.");
+    }
+
+    fn preview_keyboard(&mut self, view: &rgb_ui::DeviceView) {
+        let fill = view.color;
+        let colors = self.model.key_colors.clone();
+        let effect = match self.model.keyboard_effect.as_str() {
+            "echo-press" => rgb_core::Effect::EchoPress {
+                fade_ms: self.model.fade_ms,
+                press_color: self.model.press_color,
+                random_color: self.model.random_color,
+                colors,
+                fill: Some(fill),
+            },
+            "ripple" => rgb_core::Effect::Ripple {
+                duration_ms: self.model.fade_ms,
+                press_color: self.model.press_color,
+                random_color: self.model.random_color,
+                colors,
+                fill: Some(fill),
+            },
+            _ if colors.is_empty() => rgb_core::Effect::Static { color: fill },
+            _ => rgb_core::Effect::Direct {
+                colors,
+                fill: Some(fill),
+            },
+        };
+        self.worker.preview(
+            format!("keyboard:{}", view.device.id),
+            DaemonRequest::SetKeyboard {
+                device: view.device.id.to_string(),
+                effect,
+                preview: true,
+            },
+        );
     }
 
     fn draw_menu_preview(&mut self, ctx: &egui::Context) {

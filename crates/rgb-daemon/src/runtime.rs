@@ -1,4 +1,5 @@
 use crate::config::DaemonConfig;
+use crate::keyboard::KeyboardHub;
 use crate::openrgb_launch::gui_without_sdk_reason;
 use rgb_core::backend::BackendAvailability;
 use rgb_core::color::Rgb;
@@ -37,6 +38,7 @@ pub struct DaemonRuntime {
     last_preview: Option<Instant>,
     preview_needs_verify: bool,
     device_cache: Vec<rgb_core::DiscoveredDevice>,
+    pub keyboard: KeyboardHub,
 }
 
 impl DaemonRuntime {
@@ -66,7 +68,20 @@ impl DaemonRuntime {
             last_preview: None,
             preview_needs_verify: false,
             device_cache: Vec::new(),
+            keyboard: KeyboardHub::new(),
         }
+    }
+
+    fn sync_keyboard_hub(&self) {
+        let effect = self.live.as_ref().and_then(|profile| {
+            profile
+                .devices
+                .values()
+                .find(|setting| setting.backend == BackendKind::G512)
+                .map(|setting| setting.fallback_effect())
+        });
+        let reactive = effect.filter(|effect| effect.is_reactive());
+        self.keyboard.set_desired(reactive, self.brightness);
     }
 
     pub fn apply_named_profile(&mut self, name: &str) -> rgb_core::Result<rgb_core::ApplyReport> {
@@ -80,13 +95,16 @@ impl DaemonRuntime {
             .into_iter()
             .filter(|kind| self.engine.backend_available(*kind))
             .collect();
+        self.sync_keyboard_hub();
         Ok(report)
     }
 
     pub fn reload_and_reapply(&mut self) -> rgb_core::Result<rgb_core::ApplyReport> {
         if let Some(live) = self.live.clone() {
             info!(profile = %live.name, "re-applying live lighting state");
-            return self.apply_live_profile(&live);
+            let report = self.apply_live_profile(&live)?;
+            self.sync_keyboard_hub();
+            return Ok(report);
         }
         let name = self
             .active_profile
@@ -264,6 +282,14 @@ impl DaemonRuntime {
                 Ok(report) => DaemonResponse::ok(report),
                 Err(err) => DaemonResponse::error(err.to_string()),
             },
+            DaemonRequest::SetKeyboard {
+                device,
+                effect,
+                preview,
+            } => match self.set_keyboard(&device, effect, preview) {
+                Ok(report) => DaemonResponse::ok(report),
+                Err(err) => DaemonResponse::error(err.to_string()),
+            },
         }
     }
 
@@ -385,6 +411,7 @@ impl DaemonRuntime {
                     zones: Vec::new(),
                     effect: Some(restore_openrgb_effect(device, &colors)),
                     lcd: None,
+                    keyboard: Default::default(),
                 };
                 results.push(self.engine.apply_device_setting(&setting));
             }
@@ -444,6 +471,7 @@ impl DaemonRuntime {
                         zones,
                         effect: None,
                         lcd: None,
+                        keyboard: Default::default(),
                     };
                     results.push(self.engine.apply_device_setting(&setting));
                 }
@@ -510,13 +538,27 @@ impl DaemonRuntime {
         let devices = self.refresh_devices();
         let status = self.status_from_cache();
         let profiles = self.store.list().unwrap_or_default();
+        let (keyboard, keyboard_layout) = self.live_keyboard();
         UiState {
             status,
             devices,
             profiles,
             brightness: self.brightness,
             lighting_on: self.lighting_on,
+            keyboard,
+            keyboard_layout,
         }
+    }
+
+    fn live_keyboard(&self) -> (Option<Effect>, rgb_core::KeyboardLayout) {
+        let Some(live) = &self.live else {
+            return (None, rgb_core::KeyboardLayout::default());
+        };
+        live.devices
+            .values()
+            .find(|setting| setting.backend == BackendKind::G512)
+            .map(|setting| (setting.effect.clone(), setting.keyboard.clone()))
+            .unwrap_or((None, rgb_core::KeyboardLayout::default()))
     }
 
     fn refresh_devices(&mut self) -> Vec<rgb_core::DiscoveredDevice> {
@@ -679,6 +721,10 @@ impl DaemonRuntime {
         );
         self.remember_setting(setting.clone());
         self.lighting_on = lighting_on;
+        if setting.backend == BackendKind::G512 && !setting.fallback_effect().is_reactive() {
+            rgb_g512::set_reactive_owns_hid(false);
+        }
+        self.sync_keyboard_hub();
         if preview {
             self.pending.insert(setting.id.clone(), setting.clone());
             self.last_preview = Some(Instant::now());
@@ -745,7 +791,38 @@ impl DaemonRuntime {
                 results: Vec::new(),
             });
         }
-        self.apply_live_profile(&profile)
+        let report = self.apply_live_profile(&profile)?;
+        self.sync_keyboard_hub();
+        Ok(report)
+    }
+
+    fn set_keyboard(
+        &mut self,
+        device: &str,
+        effect: Effect,
+        preview: bool,
+    ) -> rgb_core::Result<rgb_core::engine::DeviceApplyResult> {
+        let mut setting = self.setting_for(device, None, effect.clone())?;
+        if let Some(live) = &self.live {
+            if let Some(existing) = live.devices.get(&setting.id).or_else(|| {
+                live.devices
+                    .values()
+                    .find(|entry| entry.backend == BackendKind::G512)
+            }) {
+                setting.keyboard = existing.keyboard.clone();
+            }
+        }
+        if let Effect::Direct { colors, .. }
+        | Effect::EchoPress { colors, .. }
+        | Effect::Ripple { colors, .. } = &effect
+        {
+            setting.keyboard.keys = colors.clone();
+        }
+        info!(
+            source = "set-keyboard",
+            device, preview, "applying keyboard lighting write"
+        );
+        self.commit_setting(setting, preview, true)
     }
 
     fn save_profile(
@@ -785,6 +862,12 @@ impl DaemonRuntime {
     }
 
     fn apply_live_profile(&mut self, profile: &Profile) -> rgb_core::Result<rgb_core::ApplyReport> {
+        let reactive = profile.devices.values().any(|setting| {
+            setting.backend == BackendKind::G512 && setting.fallback_effect().is_reactive()
+        });
+        if !reactive {
+            rgb_g512::set_reactive_owns_hid(false);
+        }
         if self.brightness == 100 {
             return self.engine.apply_profile(profile);
         }
@@ -808,10 +891,17 @@ impl DaemonRuntime {
                     .owner_of(&rgb_core::DeviceId::new(device))
             })
             .unwrap_or(BackendKind::OpenRgb);
+        let id = matched
+            .map(|d| d.id.to_string())
+            .unwrap_or_else(|| device.to_string());
+        let keyboard = self
+            .live
+            .as_ref()
+            .and_then(|live| live.devices.get(&id))
+            .map(|existing| existing.keyboard.clone())
+            .unwrap_or_default();
         Ok(DeviceSetting {
-            id: matched
-                .map(|d| d.id.to_string())
-                .unwrap_or_else(|| device.to_string()),
+            id,
             name: matched
                 .map(|d| d.name.clone())
                 .or_else(|| Some(device.to_string())),
@@ -861,6 +951,7 @@ impl DaemonRuntime {
             },
             effect: Some(effect),
             lcd: None,
+            keyboard,
         })
     }
 
@@ -919,6 +1010,7 @@ fn setting_from_discovered(device: &rgb_core::DiscoveredDevice, effect: Effect) 
             .collect(),
         effect: Some(effect),
         lcd: None,
+        keyboard: Default::default(),
     }
 }
 
@@ -930,6 +1022,8 @@ fn mode_name_for_effect(effect: &Effect, modes: &[String]) -> String {
         Effect::Breathing { .. } => "Breathing",
         Effect::Cycle { .. } => "Rainbow",
         Effect::Mode { name, .. } => name.as_str(),
+        Effect::EchoPress { .. } => "EchoPress",
+        Effect::Ripple { .. } => "Ripple",
     };
     modes
         .iter()
@@ -965,6 +1059,20 @@ fn effect_from_mode(mode: &str, color: Option<Rgb>) -> Effect {
         },
         "cycle" | "rainbow" | "spectrum cycle" | "color cycle" => Effect::Cycle { period_ms: 2000 },
         "direct" => Effect::Direct {
+            colors: Default::default(),
+            fill: color,
+        },
+        "echo-press" | "echo_press" | "echopress" => Effect::EchoPress {
+            fade_ms: 700,
+            press_color: color.unwrap_or(Rgb::new(255, 255, 0)),
+            random_color: false,
+            colors: Default::default(),
+            fill: color,
+        },
+        "ripple" => Effect::Ripple {
+            duration_ms: 900,
+            press_color: color.unwrap_or(Rgb::new(0, 255, 255)),
+            random_color: false,
             colors: Default::default(),
             fill: color,
         },
@@ -1020,6 +1128,38 @@ fn scale_effect(effect: &Effect, percent: u8) -> Effect {
             color: color.map(|c| scale_color(c, percent)),
             speed: *speed,
             brightness: *brightness,
+        },
+        Effect::EchoPress {
+            fade_ms,
+            press_color,
+            random_color,
+            colors,
+            fill,
+        } => Effect::EchoPress {
+            fade_ms: *fade_ms,
+            press_color: scale_color(*press_color, percent),
+            random_color: *random_color,
+            colors: colors
+                .iter()
+                .map(|(k, c)| (k.clone(), scale_color(*c, percent)))
+                .collect(),
+            fill: fill.map(|c| scale_color(c, percent)),
+        },
+        Effect::Ripple {
+            duration_ms,
+            press_color,
+            random_color,
+            colors,
+            fill,
+        } => Effect::Ripple {
+            duration_ms: *duration_ms,
+            press_color: scale_color(*press_color, percent),
+            random_color: *random_color,
+            colors: colors
+                .iter()
+                .map(|(k, c)| (k.clone(), scale_color(*c, percent)))
+                .collect(),
+            fill: fill.map(|c| scale_color(c, percent)),
         },
     }
 }

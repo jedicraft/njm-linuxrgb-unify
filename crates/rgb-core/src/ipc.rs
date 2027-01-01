@@ -115,6 +115,13 @@ pub enum DaemonRequest {
     Snapshot,
     #[serde(rename = "restore")]
     Restore { snapshot: serde_json::Value },
+    #[serde(rename = "set-keyboard")]
+    SetKeyboard {
+        device: String,
+        effect: crate::effect::Effect,
+        #[serde(default)]
+        preview: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +152,14 @@ pub struct UiState {
     pub profiles: Vec<String>,
     pub brightness: u8,
     pub lighting_on: bool,
+    /// Live G512 keyboard effect, when the daemon has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyboard: Option<crate::effect::Effect>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::effect::KeyboardLayout::is_empty"
+    )]
+    pub keyboard_layout: crate::effect::KeyboardLayout,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -11,6 +11,19 @@ use rgb_core::device::{BackendKind, DeviceId, DiscoveredDevice, ZoneInfo};
 use rgb_core::effect::{DeviceSetting, Effect};
 use rgb_core::{CoreError, Result};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static REACTIVE_OWNS_HID: AtomicBool = AtomicBool::new(false);
+
+/// While a reactive frame loop owns the LED interface, profile applies skip
+/// hardware writes so they cannot interleave with per-frame packets.
+pub fn set_reactive_owns_hid(owns: bool) {
+    REACTIVE_OWNS_HID.store(owns, Ordering::SeqCst);
+}
+
+pub fn reactive_owns_hid() -> bool {
+    REACTIVE_OWNS_HID.load(Ordering::SeqCst)
+}
 
 pub struct G512Backend<T: HidTransport> {
     transport: T,
@@ -68,7 +81,13 @@ impl<T: HidTransport> G512Backend<T> {
                 self.apply_native(NativeEffect::Cycle, Rgb::WHITE, *period_ms)
             }
             Effect::Direct { colors, fill } => self.apply_direct_map(colors, *fill),
+            Effect::EchoPress { .. } | Effect::Ripple { .. } => {
+                self.apply_effect(&effect.base_layer())
+            }
             Effect::Mode { name, color, .. } => match name.to_ascii_lowercase().as_str() {
+                "echo-press" | "echo_press" | "ripple" => self.apply_effect(&Effect::Static {
+                    color: color.unwrap_or(Rgb::DEFAULT_PURPLE),
+                }),
                 "off" => self.apply_effect(&Effect::Off),
                 "breathing" => self.apply_effect(&Effect::Breathing {
                     color: color.unwrap_or(Rgb::DEFAULT_PURPLE),
@@ -171,6 +190,8 @@ impl<T: HidTransport> LightingBackend for G512Backend<T> {
                 "Breathing".into(),
                 "Cycle".into(),
                 "Direct".into(),
+                "EchoPress".into(),
+                "Ripple".into(),
             ],
             active_mode: None,
             color: None,
@@ -240,6 +261,9 @@ impl LightingBackend for OptionalG512Backend {
     }
 
     fn apply_device(&mut self, setting: &DeviceSetting) -> Result<()> {
+        if reactive_owns_hid() {
+            return Ok(());
+        }
         if self.inner.is_none() {
             self.reconnect();
         }
