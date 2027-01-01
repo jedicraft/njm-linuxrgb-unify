@@ -1,7 +1,7 @@
 use eframe::egui::{self, Color32, RichText};
 use rgb_core::color::Rgb;
 use rgb_core::ipc::DaemonRequest;
-use rgb_ui::{draw_cooling, Client, CoolingView, CoolingWorker, UiModel, UiWorker};
+use rgb_ui::{draw_cooling, Client, CoolingView, CoolingWorker, RaiseRequest, UiModel, UiWorker};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +18,7 @@ pub struct MasterApp {
     tab: AppTab,
     screenshot_window: Option<std::path::PathBuf>,
     screenshot_menu: Option<std::path::PathBuf>,
+    raise: RaiseRequest,
     frames: u32,
     visible_frames: u32,
 }
@@ -28,6 +29,7 @@ impl MasterApp {
         screenshot_window: Option<std::path::PathBuf>,
         screenshot_menu: Option<std::path::PathBuf>,
         tab: AppTab,
+        raise: RaiseRequest,
     ) -> Self {
         let mut model = UiModel::default();
         model.refresh(&client);
@@ -39,9 +41,26 @@ impl MasterApp {
             tab,
             screenshot_window,
             screenshot_menu,
+            raise,
             frames: 0,
             visible_frames: 0,
         }
+    }
+
+    fn raise_window(&self, ctx: &egui::Context) {
+        let Some(token) = self.raise.take() else {
+            return;
+        };
+        if let Some(token) = token {
+            std::env::set_var("XDG_ACTIVATION_TOKEN", token);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+            egui::UserAttentionType::Informational,
+        ));
+        ctx.request_repaint();
     }
 }
 
@@ -59,6 +78,7 @@ impl eframe::App for MasterApp {
             self.model.error = Some(err);
         }
         ctx.request_repaint_after(Duration::from_millis(50));
+        self.raise_window(ctx);
 
         if self.screenshot_menu.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));

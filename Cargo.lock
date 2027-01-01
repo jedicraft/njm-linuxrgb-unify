@@ -2788,6 +2788,7 @@ dependencies = [
  "eframe",
  "image",
  "ksni",
+ "libc",
  "rgb-coolercontrol",
  "rgb-core",
  "rgb-daemon",

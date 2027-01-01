@@ -8,18 +8,36 @@ use std::sync::{Arc, Mutex};
 
 pub struct TrayFlags {
     pub open_window: AtomicBool,
+    activation_token: Mutex<Option<String>>,
 }
 
 impl TrayFlags {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             open_window: AtomicBool::new(false),
+            activation_token: Mutex::new(None),
         })
     }
 
     pub fn request_open(&self) {
+        self.request_open_with_token(tray_activation_token());
+    }
+
+    pub fn request_open_with_token(&self, token: Option<String>) {
+        *self.activation_token.lock().unwrap() = token;
         self.open_window.store(true, Ordering::SeqCst);
     }
+
+    pub fn take_token(&self) -> Option<String> {
+        self.activation_token.lock().unwrap().take()
+    }
+}
+
+fn tray_activation_token() -> Option<String> {
+    ksni::current_xdg_activation_token().or_else(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        ksni::current_xdg_activation_token()
+    })
 }
 
 pub struct MasterTray {

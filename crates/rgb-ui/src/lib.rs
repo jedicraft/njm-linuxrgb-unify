@@ -5,6 +5,7 @@ pub mod cooling;
 pub mod instance;
 pub mod lifecycle;
 pub mod model;
+pub mod window_ipc;
 pub mod worker;
 
 pub use client::Client;
@@ -17,4 +18,8 @@ pub use lifecycle::{
     should_spawn_window_child, tray_process_creates_window, window_process_creates_tray,
 };
 pub use model::{DeviceView, UiModel};
+pub use window_ipc::{
+    decide_existing_window, inspect_window_holder, raise_running_window, replace_window_holder,
+    request_tray_open, ControlServer, ExistingWindowDecision, RaiseRequest,
+};
 pub use worker::UiWorker;

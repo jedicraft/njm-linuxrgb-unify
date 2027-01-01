@@ -7,17 +7,20 @@ use clap::Parser;
 use eframe::egui;
 use rgb_core::ipc::resolve_socket_path;
 use rgb_ui::{
-    should_spawn_window_child, try_acquire_tray_lock, try_acquire_window_lock,
-    window_instance_running, Client,
+    inspect_window_holder, raise_running_window, replace_window_holder, request_tray_open,
+    tray_instance_running, try_acquire_tray_lock, try_acquire_window_lock, window_instance_running,
+    Client, ControlServer, ExistingWindowDecision, RaiseRequest,
 };
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tray::{spawn_tray, TrayFlags};
 
 /// Wayland app_id / X11 WM_CLASS. Must match `rgb-master.desktop`.
 const APP_ID: &str = "rgb-master";
+static STOP_TRAY: AtomicBool = AtomicBool::new(false);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -39,6 +42,9 @@ struct Args {
     /// Open the Cooling tab.
     #[arg(long, default_value_t = false)]
     cooling: bool,
+    /// Internal: this `--window` was spawned by the tray and must not delegate back.
+    #[arg(long, default_value_t = false, hide = true)]
+    from_tray: bool,
 }
 
 fn main() -> eframe::Result<()> {
@@ -69,22 +75,50 @@ fn main() -> eframe::Result<()> {
             args.screenshot_window,
             args.screenshot_menu,
             args.cooling,
+            RaiseRequest::new(),
         );
     }
 
     if args.window {
-        return run_window_process(socket, args.cooling);
+        if args.from_tray {
+            return run_window_process(socket, args.cooling);
+        }
+        return run_window_or_delegate(socket, args.cooling);
     }
 
     run_tray_process(socket, args.socket)
+}
+
+fn run_window_or_delegate(socket: PathBuf, cooling: bool) -> eframe::Result<()> {
+    if tray_instance_running() {
+        let token = activation_token();
+        if request_tray_open(token, Duration::from_secs(1)) {
+            tracing::info!("delegated --window to the running tray");
+            return Ok(());
+        }
+        tracing::warn!("tray is running but did not accept the open request");
+    }
+    run_window_process(socket, cooling)
 }
 
 fn run_window_process(socket: PathBuf, cooling: bool) -> eframe::Result<()> {
     let _lock = match try_acquire_window_lock() {
         Ok(Some(lock)) => lock,
         Ok(None) => {
-            tracing::info!("control window already running");
-            return Ok(());
+            if raise_or_replace_existing(None) {
+                return Ok(());
+            }
+            match try_acquire_window_lock() {
+                Ok(Some(lock)) => lock,
+                Ok(None) => {
+                    tracing::warn!("control window lock is still held after replace");
+                    return Ok(());
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not acquire window lock");
+                    return Ok(());
+                }
+            }
         }
         Err(err) => {
             tracing::warn!(error = %err, "could not acquire window lock");
@@ -93,8 +127,16 @@ fn run_window_process(socket: PathBuf, cooling: bool) -> eframe::Result<()> {
     };
     // Keep the control window out of KDE/X11 session restore.
     std::env::remove_var("SESSION_MANAGER");
+    let raise = RaiseRequest::new();
+    let _server = match ControlServer::spawn_window(raise.clone()) {
+        Ok(server) => server,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not bind window control socket");
+            return Ok(());
+        }
+    };
     tracing::info!("control window open");
-    let result = run_window(Client::new(socket), None, None, cooling);
+    let result = run_window(Client::new(socket), None, None, cooling, raise);
     tracing::info!("control window close");
     result
 }
@@ -104,7 +146,7 @@ fn run_tray_process(socket: PathBuf, socket_arg: Option<PathBuf>) -> eframe::Res
         Ok(Some(lock)) => lock,
         Ok(None) => {
             tracing::info!("rgb-master tray already running; opening the control window");
-            return run_window_process(socket, false);
+            return run_window_or_delegate(socket, false);
         }
         Err(err) => {
             tracing::warn!(error = %err, "could not acquire tray lock");
@@ -112,44 +154,118 @@ fn run_tray_process(socket: PathBuf, socket_arg: Option<PathBuf>) -> eframe::Res
         }
     };
 
+    install_stop_handler();
+    reap_unusable_window();
+
     let client = Client::new(socket);
     let flags = TrayFlags::new();
     let snapshot = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), 100u8, true, false)));
     spawn_tray(client, flags.clone(), snapshot);
+    let open_flags = flags.clone();
+    let _tray_server = match ControlServer::spawn_tray(Arc::new(move |token| {
+        open_flags.request_open_with_token(token);
+    })) {
+        Ok(server) => server,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not bind tray control socket");
+            return Ok(());
+        }
+    };
     tracing::info!("rgb-master tray running");
 
     let mut window_child: Option<Child> = None;
-    loop {
+    while !STOP_TRAY.load(Ordering::SeqCst) {
         reap_window_child(&mut window_child);
         if flags.open_window.swap(false, Ordering::SeqCst) {
-            let already_open = window_child_running(&window_child) || window_instance_running();
-            if should_spawn_window_child(already_open) {
-                match spawn_window_child(socket_arg.as_ref()) {
-                    Ok(child) => {
-                        tracing::info!(pid = child.id(), "spawned control window");
-                        window_child = Some(child);
-                    }
-                    Err(err) => tracing::warn!(error = %err, "could not spawn control window"),
-                }
-            } else {
-                tracing::info!("control window already running");
-            }
+            let token = flags.take_token();
+            open_or_raise_from_tray(&mut window_child, socket_arg.as_ref(), token);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    stop_window_child(&mut window_child);
+    tracing::info!("rgb-master tray stopping");
+    Ok(())
 }
 
-fn spawn_window_child(socket: Option<&PathBuf>) -> std::io::Result<Child> {
+fn open_or_raise_from_tray(
+    window_child: &mut Option<Child>,
+    socket: Option<&PathBuf>,
+    token: Option<String>,
+) {
+    if window_child_running(window_child) || window_instance_running() {
+        if raise_or_replace_existing(token.clone()) {
+            tracing::info!("raised the existing control window");
+            return;
+        }
+        reap_window_child(window_child);
+    }
+    match spawn_window_child(socket, token) {
+        Ok(child) => {
+            tracing::info!(pid = child.id(), "spawned control window");
+            *window_child = Some(child);
+        }
+        Err(err) => tracing::warn!(error = %err, "could not spawn control window"),
+    }
+}
+
+fn raise_or_replace_existing(token: Option<String>) -> bool {
+    let current = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(_) => return false,
+    };
+    let Some((pid, decision)) = inspect_window_holder(&current) else {
+        return raise_running_window(token, Duration::from_secs(1));
+    };
+    match decision {
+        ExistingWindowDecision::Raise => {
+            if raise_running_window(token, Duration::from_secs(1)) {
+                true
+            } else {
+                tracing::warn!(pid, "window holder did not raise; replacing it");
+                replace_window_holder(pid);
+                false
+            }
+        }
+        ExistingWindowDecision::ReplaceStale => {
+            tracing::warn!(pid, "stale control window lock; replacing holder");
+            replace_window_holder(pid);
+            false
+        }
+        ExistingWindowDecision::ReplaceDifferentBinary => {
+            tracing::warn!(pid, "control window is a different or replaced binary; replacing holder");
+            replace_window_holder(pid);
+            false
+        }
+    }
+}
+
+fn reap_unusable_window() {
+    let Ok(current) = std::env::current_exe() else {
+        return;
+    };
+    if let Some((pid, decision)) = inspect_window_holder(&current) {
+        if decision != ExistingWindowDecision::Raise {
+            tracing::warn!(pid, ?decision, "reaping leftover control window at tray start");
+            replace_window_holder(pid);
+        }
+    }
+}
+
+fn spawn_window_child(socket: Option<&PathBuf>, token: Option<String>) -> std::io::Result<Child> {
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
     command
         .arg("--window")
+        .arg("--from-tray")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .env_remove("SESSION_MANAGER");
     if let Some(socket) = socket {
         command.arg("--socket").arg(socket);
+    }
+    if let Some(token) = token {
+        command.env("XDG_ACTIVATION_TOKEN", token);
     }
     command.spawn()
 }
@@ -168,11 +284,52 @@ fn reap_window_child(child: &mut Option<Child>) {
     }
 }
 
+fn stop_window_child(child: &mut Option<Child>) {
+    if let Some(running) = child.as_mut() {
+        let _ = running.kill();
+        let _ = running.wait();
+    }
+    *child = None;
+    if let Ok(current) = std::env::current_exe() {
+        if let Some((pid, _)) = inspect_window_holder(&current) {
+            replace_window_holder(pid);
+        }
+    }
+}
+
+fn activation_token() -> Option<String> {
+    if let Some(token) = ksni_token() {
+        return Some(token);
+    }
+    std::env::var("XDG_ACTIVATION_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty())
+}
+
+fn ksni_token() -> Option<String> {
+    ksni::current_xdg_activation_token().or_else(|| {
+        std::thread::sleep(Duration::from_millis(1));
+        ksni::current_xdg_activation_token()
+    })
+}
+
+extern "C" fn on_stop_signal(_: libc::c_int) {
+    STOP_TRAY.store(true, Ordering::SeqCst);
+}
+
+fn install_stop_handler() {
+    unsafe {
+        libc::signal(libc::SIGTERM, on_stop_signal as *const () as usize);
+        libc::signal(libc::SIGINT, on_stop_signal as *const () as usize);
+    }
+}
+
 fn run_window(
     client: Client,
     screenshot_window: Option<PathBuf>,
     screenshot_menu: Option<PathBuf>,
     cooling: bool,
+    raise: RaiseRequest,
 ) -> eframe::Result<()> {
     let (icon_w, icon_h, icon_rgba) = crate::icon::rgba_icon_sized(64);
     let icon = egui::IconData {
@@ -219,6 +376,7 @@ fn run_window(
                 } else {
                     app::AppTab::Lighting
                 },
+                raise,
             )))
         }),
     )
