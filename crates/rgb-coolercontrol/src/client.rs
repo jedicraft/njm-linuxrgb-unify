@@ -92,11 +92,29 @@ impl CoolerControlClient {
                 status: 429,
                 body: response.text(),
             }),
+            503 => Err(CoolerControlError::Http {
+                status: 503,
+                body: response.text(),
+            }),
             status => Err(CoolerControlError::Http {
                 status,
                 body: response.text(),
             }),
         }
+    }
+
+    /// CoolerControl 5.2.1 accepts a login while the default password is still set.
+    /// `/verify-session` then returns 401 until the password is changed in the web UI.
+    pub fn verify_session(&self) -> Result<()> {
+        let response = self.send("POST", "/verify-session", &[], None)?;
+        let body = response.text();
+        if response.status == 401 && default_password_blocks_session(&body) {
+            return Err(CoolerControlError::PasswordChangeRequired {
+                status: 401,
+                ui_url: format!("http://{}:{}", self.host, self.port),
+            });
+        }
+        self.expect_ok_status(&response)
     }
 
     pub fn create_write_token(&self) -> Result<CreateTokenResponse> {
@@ -291,6 +309,12 @@ impl CoolerControlClient {
     }
 
     fn expect_ok_status(&self, response: &HttpResponse) -> Result<()> {
+        if response.status == 401 && default_password_blocks_session(&response.text()) {
+            return Err(CoolerControlError::PasswordChangeRequired {
+                status: 401,
+                ui_url: format!("http://{}:{}", self.host, self.port),
+            });
+        }
         match response.status {
             200 | 204 => Ok(()),
             401 => Err(CoolerControlError::Unauthorized),
@@ -301,4 +325,9 @@ impl CoolerControlClient {
             }),
         }
     }
+}
+
+fn default_password_blocks_session(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("default password")
 }

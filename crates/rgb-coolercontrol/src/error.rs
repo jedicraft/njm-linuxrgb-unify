@@ -12,8 +12,14 @@ pub enum CoolerControlError {
     Toml(#[from] toml::de::Error),
     #[error("CoolerControl is not reachable: {0}")]
     Unreachable(String),
-    #[error("CoolerControl authentication failed")]
+    #[error(
+        "CoolerControl rejected the password (HTTP 401). Use the same password as the CoolerControl web UI. If the password is forgotten, `sudo coolercontrold --reset-password` restores the default, which then has to be changed once in the CoolerControl web UI."
+    )]
     Unauthorized,
+    #[error(
+        "CoolerControl still requires its default password to be changed (HTTP {status}). Open the CoolerControl web UI at {ui_url} and change the password once, then return here and enter the new password."
+    )]
+    PasswordChangeRequired { status: u16, ui_url: String },
     #[error("CoolerControl refused the request: {0}")]
     Forbidden(String),
     #[error("CoolerControl HTTP {status}: {body}")]

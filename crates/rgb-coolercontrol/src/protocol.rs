@@ -3,8 +3,6 @@ use std::collections::BTreeMap;
 
 /// Documented CoolerControl admin username. It is part of the public API.
 pub const ADMIN_USERNAME: &str = "CCAdmin";
-/// Documented default password, shown as a hint during first-run setup.
-pub const DEFAULT_PASSWORD_HINT: &str = "coolAdmin";
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 11987;
 pub const TOKEN_LABEL: &str = "rgb-master";

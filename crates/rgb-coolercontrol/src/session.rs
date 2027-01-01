@@ -126,7 +126,10 @@ impl CoolingSession {
                 }
                 Ok(None) => {
                     self.phase = SessionPhase::NeedsPassword {
-                        reason: "rgb-master needs a CoolerControl access token. Enter the CoolerControl password once. The default password is coolAdmin. The password is not stored.".into(),
+                        reason: format!(
+                            "Enter the CoolerControl password. This is the same password used in the CoolerControl web UI at http://{}:{}. The password is not stored.",
+                            self.config.host, self.config.port
+                        ),
                     };
                 }
                 Err(err) => {
@@ -150,6 +153,7 @@ impl CoolingSession {
     pub fn login_and_mint(&mut self, password: &str) -> Result<()> {
         self.client.detect()?;
         self.client.login(password)?;
+        self.client.verify_session()?;
         let created = self.client.create_write_token()?;
         if created.token.trim().is_empty() {
             return Err(CoolerControlError::msg(

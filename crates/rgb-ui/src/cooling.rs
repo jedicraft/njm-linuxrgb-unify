@@ -1,7 +1,6 @@
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use rgb_coolercontrol::{
     ChannelLive, ChannelMode, CoolingSession, CoolingSnapshot, SessionPhase, TempSource,
-    DEFAULT_PASSWORD_HINT,
 };
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -274,9 +273,7 @@ pub fn draw_cooling(ui: &mut egui::Ui, worker: &CoolingWorker, view: &mut Coolin
                     if view.password.len() == 1 { "" } else { "s" }
                 ));
             }
-            ui.small(format!(
-                "The default CoolerControl password is {DEFAULT_PASSWORD_HINT}. rgb-master stores only an access token."
-            ));
+            ui.small("Use the same password as the CoolerControl web UI. rgb-master stores only an access token.");
             if let Some(err) = &view.error {
                 ui.colored_label(Color32::LIGHT_RED, err);
             }

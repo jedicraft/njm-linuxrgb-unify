@@ -21,6 +21,7 @@ fn env_lock() -> &'static Mutex<()> {
 #[derive(Clone)]
 struct FakeState {
     password: String,
+    default_password: bool,
     session: Option<String>,
     tokens: HashMap<String, bool>,
     revoked: bool,
@@ -42,7 +43,8 @@ impl Default for FakeState {
             },
         );
         Self {
-            password: "coolAdmin".into(),
+            password: "changed-password".into(),
+            default_password: false,
             session: None,
             tokens: HashMap::new(),
             revoked: false,
@@ -176,6 +178,16 @@ fn route(
     let authed = authorized(headers, state);
     if !authed.ok {
         return (401, vec![], b"unauthorized".to_vec());
+    }
+    if method == "POST" && path == "/verify-session" {
+        if state.lock().unwrap().default_password {
+            return (
+                401,
+                vec![],
+                b"The Default password or a reset has invalidated the session.".to_vec(),
+            );
+        }
+        return (200, vec![], Vec::new());
     }
 
     match (method, path) {
@@ -461,10 +473,41 @@ fn handshake_detects_without_auth() {
 }
 
 #[test]
+fn wrong_password_reports_http_401() {
+    let server = FakeServer::spawn();
+    let mut client = server.client();
+    let err = client.login("not-the-password").unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("rejected the password"));
+    assert!(message.contains("HTTP 401"));
+    assert!(message.contains("CoolerControl web UI"));
+    assert!(message.contains("coolercontrold --reset-password"));
+}
+
+#[test]
+fn unchanged_default_password_asks_for_a_web_ui_change() {
+    let server = FakeServer::spawn();
+    server.state.lock().unwrap().password = "coolAdmin".into();
+    server.state.lock().unwrap().default_password = true;
+    let config = CoolingConfig {
+        host: "127.0.0.1".into(),
+        port: server.port,
+        ..CoolingConfig::default()
+    };
+    let mut session = CoolingSession::from_config(config);
+    let err = session.login_and_mint("coolAdmin").unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("default password"));
+    assert!(message.contains("HTTP 401"));
+    assert!(message.contains("web UI"));
+    assert!(server.state.lock().unwrap().minted.is_empty());
+}
+
+#[test]
 fn login_mints_write_token_labelled_rgb_master() {
     let server = FakeServer::spawn();
     let mut client = server.client();
-    client.login("coolAdmin").unwrap();
+    client.login("changed-password").unwrap();
     let created = client.create_write_token().unwrap();
     assert_eq!(created.label, TOKEN_LABEL);
     assert!(created.write_access);
@@ -479,7 +522,7 @@ fn login_mints_write_token_labelled_rgb_master() {
 fn bearer_token_reads_devices_and_status() {
     let server = FakeServer::spawn();
     let mut client = server.client();
-    client.login("coolAdmin").unwrap();
+    client.login("changed-password").unwrap();
     let token = client.create_write_token().unwrap().token;
     client.set_token(token);
     let devices = client.devices().unwrap();
@@ -492,7 +535,7 @@ fn bearer_token_reads_devices_and_status() {
 fn settings_writes_manual_profile_and_reset() {
     let server = FakeServer::spawn();
     let mut client = server.client();
-    client.login("coolAdmin").unwrap();
+    client.login("changed-password").unwrap();
     client.set_token(client.create_write_token().unwrap().token);
     client.set_manual("dev-hwmon", "fan7", 100).unwrap();
     client.set_profile("dev-hwmon", "fan1", "user-quiet").unwrap();
@@ -507,7 +550,7 @@ fn settings_writes_manual_profile_and_reset() {
 fn profile_upsert_creates_then_updates_without_clobbering_user_profiles() {
     let server = FakeServer::spawn();
     let mut client = server.client();
-    client.login("coolAdmin").unwrap();
+    client.login("changed-password").unwrap();
     client.set_token(client.create_write_token().unwrap().token);
     let profile = Profile::graph(
         "owned-1",
@@ -543,7 +586,7 @@ fn session_mints_token_and_reprompts_after_401() {
         };
         let mut session = CoolingSession::from_config(config);
         assert!(matches!(session.probe(), SessionPhase::NeedsPassword { .. }));
-        session.login_and_mint("coolAdmin").unwrap();
+        session.login_and_mint("changed-password").unwrap();
         assert_eq!(session.phase(), &SessionPhase::Ready);
         let snapshot = session.snapshot().unwrap();
         assert!(snapshot.channels.iter().any(|channel| channel.channel == "fan7"));

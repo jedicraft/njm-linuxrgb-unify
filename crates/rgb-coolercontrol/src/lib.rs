@@ -16,7 +16,7 @@ pub use config::{config_dir, CoolingConfig};
 pub use error::{CoolerControlError, Result};
 pub use protocol::{
     rgb_master_profile_name, ChannelSetting, DeviceDto, Handshake, Profile, TempSource,
-    DEFAULT_HOST, DEFAULT_PASSWORD_HINT, DEFAULT_PORT, PROFILE_NAME_PREFIX, TOKEN_LABEL,
+    DEFAULT_HOST, DEFAULT_PORT, PROFILE_NAME_PREFIX, TOKEN_LABEL,
     UNMANAGED_PROFILE_UID,
 };
 pub use session::{
