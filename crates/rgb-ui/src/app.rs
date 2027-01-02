@@ -338,7 +338,7 @@ impl MasterApp {
                         self.cooling_view.snapshot = latest.snapshot;
                     }
                     if !self.lianli_view.demo {
-                        self.lianli_view = self.lianli.view();
+                        rgb_ui::refresh_lianli_view(&mut self.lianli_view, &self.lianli.view());
                     }
                     draw_dashboard(ui, &self.model, &self.cooling_view, &self.lianli_view);
                 }
@@ -358,7 +358,7 @@ impl MasterApp {
                         self.cooling_view.snapshot = latest.snapshot;
                     }
                     if !self.lianli_view.demo {
-                        self.lianli_view = self.lianli.view();
+                        rgb_ui::refresh_lianli_view(&mut self.lianli_view, &self.lianli.view());
                     }
                     if let Some(snapshot) = self.cooling_view.snapshot.clone() {
                         for temp in &snapshot.temps {

@@ -32,7 +32,10 @@ pub use lifecycle::{
     should_spawn_window_child, tray_process_creates_window, window_process_creates_tray,
 };
 pub use lighting::{draw_lighting, LightingUi};
-pub use lianli::{demo_aio_snapshot, draw_lianli, LianLiView, LianLiWorker};
+pub use lianli::{
+    apply_media_draft, demo_aio_snapshot, draw_lianli, media_type_from_path, refresh_lianli_view,
+    LianLiView, LianLiWorker,
+};
 pub use model::{DeviceView, UiModel};
 pub use temperatures::draw_temperatures;
 pub use window_ipc::{

@@ -6,7 +6,8 @@ use eframe::egui::{self, Color32, RichText};
 use rgb_core::ipc::DaemonRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -170,6 +171,8 @@ pub struct LianLiView {
     pub pending_pump: Option<SpeedWrite>,
     pub media_offer_copy: bool,
     pub synced: bool,
+    /// Set only after a successful import. The UI draft adopts this path once.
+    pub staged_media_path: Option<String>,
 }
 
 impl Default for LianLiView {
@@ -193,7 +196,63 @@ impl Default for LianLiView {
             pending_pump: None,
             media_offer_copy: false,
             synced: false,
+            staged_media_path: None,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PickerOutcome {
+    Picked { picker: &'static str, path: String },
+    Cancelled { picker: &'static str },
+    Failed(String),
+}
+
+struct MediaPicker {
+    tx: Sender<PickerOutcome>,
+    rx: Mutex<mpsc::Receiver<PickerOutcome>>,
+    busy: AtomicBool,
+}
+
+impl MediaPicker {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx: Mutex::new(rx),
+            busy: AtomicBool::new(false),
+        }
+    }
+
+    fn start(&self) {
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let outcome = pick_media_file();
+            let _ = tx.send(outcome);
+        });
+    }
+
+    fn poll(&self) -> Option<PickerOutcome> {
+        match self.rx.lock().unwrap().try_recv() {
+            Ok(outcome) => {
+                self.busy.store(false, Ordering::SeqCst);
+                Some(outcome)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.busy.store(false, Ordering::SeqCst);
+                Some(PickerOutcome::Failed(
+                    "The file picker stopped before it returned a file.".into(),
+                ))
+            }
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
     }
 }
 
@@ -204,10 +263,10 @@ enum Command {
     RetryMedia,
 }
 
-#[derive(Clone)]
 pub struct LianLiWorker {
     tx: Sender<Command>,
     snapshot: Arc<Mutex<LianLiView>>,
+    picker: MediaPicker,
 }
 
 impl LianLiWorker {
@@ -282,10 +341,15 @@ impl LianLiWorker {
                         match client.request(&DaemonRequest::LianliImportMedia { path }) {
                             Ok(data) => {
                                 if let Some(dest) = data.get("path").and_then(|v| v.as_str()) {
-                                    worker_snapshot.lock().unwrap().media_path = dest.to_string();
-                                    worker_snapshot.lock().unwrap().media_offer_copy = false;
-                                    let media_type =
-                                        worker_snapshot.lock().unwrap().media_type.clone();
+                                    {
+                                        let mut view = worker_snapshot.lock().unwrap();
+                                        view.staged_media_path = Some(dest.to_string());
+                                        view.media_offer_copy = false;
+                                    }
+                                    let media_type = media_type_from_path(dest)
+                                        .unwrap_or_else(|| {
+                                            worker_snapshot.lock().unwrap().media_type.clone()
+                                        });
                                     let _ = tx_check(&client, dest, &media_type, &worker_snapshot);
                                 }
                             }
@@ -312,7 +376,11 @@ impl LianLiWorker {
                 }
             }
         });
-        Self { tx, snapshot }
+        Self {
+            tx,
+            snapshot,
+            picker: MediaPicker::new(),
+        }
     }
 
     pub fn view(&self) -> LianLiView {
@@ -450,23 +518,70 @@ pub fn demo_aio_snapshot() -> AioSnapshot {
     }
 }
 
+/// Copy live snapshot fields into the tab without replacing the media draft.
+pub fn refresh_lianli_view(view: &mut LianLiView, latest: &LianLiView) {
+    view.snapshot = latest.snapshot.clone();
+    if latest.error.is_some() {
+        view.error = latest.error.clone();
+    }
+    view.media_offer_copy = latest.media_offer_copy;
+    if let Some(path) = latest.staged_media_path.clone() {
+        if view.staged_media_path.as_ref() != Some(&path) {
+            apply_media_draft(view, path.clone());
+            view.staged_media_path = Some(path);
+            view.media_offer_copy = false;
+        }
+    }
+    if !view.synced && view.snapshot.available {
+        sync_drafts(view, &view.snapshot.clone());
+        view.synced = true;
+    }
+}
+
+pub fn apply_media_draft(view: &mut LianLiView, path: String) {
+    if let Some(media_type) = media_type_from_path(&path) {
+        view.media_type = media_type;
+    }
+    view.media_path = path;
+    view.media_offer_copy = false;
+}
+
+pub fn media_type_from_path(path: &str) -> Option<String> {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "webm" | "avi" => Some("video".into()),
+        "gif" => Some("gif".into()),
+        "png" | "jpg" | "jpeg" => Some("image".into()),
+        _ => None,
+    }
+}
+
 pub fn draw_lianli(ui: &mut egui::Ui, worker: &LianLiWorker, view: &mut LianLiView) {
     if !view.demo {
-        let latest = worker.view();
-        view.snapshot = latest.snapshot;
-        view.error = latest.error;
-        view.media_offer_copy = latest.media_offer_copy;
-        if !view.synced && view.snapshot.available {
-            sync_drafts(view, &view.snapshot.clone());
-            view.synced = true;
-        }
-        if !latest.media_path.is_empty() && latest.media_path != view.media_path {
-            view.media_path = latest.media_path;
-        }
-        if view.media_path.is_empty() {
-            if let Some(path) = view.snapshot.lcd.as_ref().and_then(|lcd| lcd.path.clone()) {
-                view.media_path = path;
+        refresh_lianli_view(view, &worker.view());
+        if let Some(outcome) = worker.picker.poll() {
+            match outcome {
+                PickerOutcome::Picked { picker, path } => {
+                    tracing::info!(picker, path = %path, "LCD media picker result");
+                    apply_media_draft(view, path.clone());
+                    view.error = None;
+                    worker.check_media(path, view.media_type.clone());
+                }
+                PickerOutcome::Cancelled { picker } => {
+                    tracing::info!(picker, "LCD media picker cancelled");
+                }
+                PickerOutcome::Failed(err) => {
+                    tracing::info!(error = %err, "LCD media picker failed");
+                    view.error = Some(err);
+                }
             }
+        }
+        if worker.picker.busy() {
+            ui.ctx().request_repaint();
         }
     }
 
@@ -724,19 +839,34 @@ fn draw_lcd(ui: &mut egui::Ui, worker: &LianLiWorker, view: &mut LianLiView) {
             ui.selectable_value(&mut view.media_type, "image".into(), "Image");
             ui.selectable_value(&mut view.media_type, "video".into(), "Video");
             ui.selectable_value(&mut view.media_type, "gif".into(), "GIF");
-            if ui.button("Browse").clicked() {
-                if let Some(path) = pick_media_file() {
-                    view.media_path = path;
-                }
+            if ui
+                .add_enabled(!worker.picker.busy(), egui::Button::new("Browse"))
+                .clicked()
+                && !view.demo
+            {
+                tracing::info!("opening LCD media picker");
+                worker.picker.start();
             }
             if ui.button("Apply media").clicked() && !view.demo {
                 if view.media_path.trim().is_empty() {
                     view.error = Some("Choose a media file before applying.".into());
                 } else {
+                    tracing::info!(
+                        path = %view.media_path,
+                        media_type = %view.media_type,
+                        "applying LCD media path"
+                    );
                     worker.check_media(view.media_path.clone(), view.media_type.clone());
                 }
             }
         });
+        if worker.picker.busy() {
+            widgets::muted(ui, "Choose a file in the dialog. The window stays open.");
+        }
+        widgets::muted(
+            ui,
+            "Copy for LCD appears only when user lianli cannot read the chosen file. Readable files, including NTFS videos, are applied directly.",
+        );
         if view.media_offer_copy {
             ui.colored_label(
                 WARN,
@@ -812,7 +942,69 @@ fn color_row(ui: &mut egui::Ui, label: &str, color: &mut [u8; 4]) {
     });
 }
 
-fn pick_media_file() -> Option<String> {
+fn pick_media_file() -> PickerOutcome {
+    match pick_with_portal() {
+        Ok(Some(path)) => {
+            tracing::info!(picker = "xdg-portal", path = %path, "LCD media picker chose a file");
+            PickerOutcome::Picked {
+                picker: "xdg-portal",
+                path,
+            }
+        }
+        Ok(None) => {
+            tracing::info!(picker = "xdg-portal", "LCD media picker cancelled");
+            PickerOutcome::Cancelled {
+                picker: "xdg-portal",
+            }
+        }
+        Err(err) => {
+            tracing::info!(picker = "xdg-portal", error = %err, "LCD media portal picker failed");
+            pick_with_fallback(&err)
+        }
+    }
+}
+
+fn pick_with_portal() -> Result<Option<String>, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("Could not start the portal runtime: {err}"))?;
+    runtime.block_on(async {
+        let filter = ashpd::desktop::file_chooser::FileFilter::new("Media")
+            .glob("*.png")
+            .glob("*.jpg")
+            .glob("*.jpeg")
+            .glob("*.gif")
+            .glob("*.mp4")
+            .glob("*.webm")
+            .glob("*.avi");
+        let request = ashpd::desktop::file_chooser::SelectedFiles::open_file()
+            .title("Choose LCD media")
+            .accept_label("Choose")
+            .modal(true)
+            .multiple(false)
+            .filter(filter)
+            .send()
+            .await
+            .map_err(|err| err.to_string())?;
+        match request.response() {
+            Ok(files) => {
+                let Some(uri) = files.uris().first() else {
+                    return Ok(None);
+                };
+                file_uri_to_path(uri.as_ref())
+                    .map(Some)
+                    .ok_or_else(|| {
+                        format!("The portal returned a path that is not a local file: {uri}")
+                    })
+            }
+            Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => Ok(None),
+            Err(err) => Err(err.to_string()),
+        }
+    })
+}
+
+fn pick_with_fallback(portal_error: &str) -> PickerOutcome {
     for (bin, args) in [
         (
             "zenity",
@@ -824,19 +1016,83 @@ fn pick_media_file() -> Option<String> {
         ),
         (
             "kdialog",
-            vec!["--getopenfilename", ".", "*.png *.jpg *.gif *.mp4"],
+            vec![
+                "--getopenfilename",
+                ".",
+                "*.png *.jpg *.jpeg *.gif *.mp4 *.webm *.avi",
+            ],
         ),
     ] {
-        if let Ok(output) = std::process::Command::new(bin).args(args).output() {
-            if output.status.success() {
+        match std::process::Command::new(bin).args(&args).output() {
+            Ok(output) if output.status.success() => {
                 let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !path.is_empty() {
-                    return Some(path);
+                if path.is_empty() {
+                    tracing::info!(picker = bin, "LCD media picker returned an empty path");
+                    continue;
                 }
+                tracing::info!(picker = bin, path = %path, "LCD media picker chose a file");
+                return PickerOutcome::Picked { picker: bin, path };
+            }
+            Ok(output) if output.status.code() == Some(1) => {
+                tracing::info!(picker = bin, "LCD media picker cancelled");
+                return PickerOutcome::Cancelled { picker: bin };
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                tracing::info!(
+                    picker = bin,
+                    status = %output.status,
+                    error = %stderr,
+                    "LCD media picker failed"
+                );
+            }
+            Err(err) => {
+                tracing::info!(picker = bin, error = %err, "LCD media picker could not start");
             }
         }
     }
-    None
+    PickerOutcome::Failed(format!(
+        "Could not open a file picker. The desktop portal failed ({portal_error}), and zenity and kdialog did not return a file."
+    ))
+}
+
+fn file_uri_to_path(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let path = if let Some(stripped) = rest.strip_prefix("localhost") {
+        stripped
+    } else if rest.starts_with('/') {
+        rest
+    } else {
+        return None;
+    };
+    Some(percent_decode(path))
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn from_hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 pub fn compare_rpm(channel: &rgb_coolercontrol::ChannelLive, aio: &AioSnapshot) -> Option<u16> {
@@ -854,4 +1110,79 @@ pub fn compare_rpm(channel: &rgb_coolercontrol::ChannelLive, aio: &AioSnapshot) 
         return aio.fans.first().and_then(|fan| fan.rpm);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synced_view(path: &str) -> LianLiView {
+        let mut view = LianLiView {
+            snapshot: demo_aio_snapshot(),
+            synced: true,
+            media_path: path.into(),
+            media_type: "video".into(),
+            ..LianLiView::default()
+        };
+        view.snapshot.lcd.as_mut().unwrap().path = Some(path.into());
+        view
+    }
+
+    #[test]
+    fn picker_result_updates_the_draft_and_survives_snapshot_refresh() {
+        let old = "/ntfs/multimediaFiles/videos/Sonic-SYZ-final_480x480_mid_send.mp4";
+        let picked = "/ntfs/multimediaFiles/videos/next-clip.gif";
+        let mut view = synced_view(old);
+        let mut worker = synced_view(old);
+        worker.snapshot.liquid_c = Some(33.0);
+
+        apply_media_draft(&mut view, picked.into());
+        assert_eq!(view.media_path, picked);
+        assert_eq!(view.media_type, "gif");
+
+        refresh_lianli_view(&mut view, &worker);
+        assert_eq!(view.media_path, picked);
+        assert_eq!(view.media_type, "gif");
+        assert_eq!(view.snapshot.liquid_c, Some(33.0));
+        assert_eq!(
+            view.snapshot.lcd.as_ref().unwrap().path.as_deref(),
+            Some(old)
+        );
+    }
+
+    #[test]
+    fn successful_import_is_the_only_worker_update_that_replaces_the_draft() {
+        let mut view = synced_view("/ntfs/old.mp4");
+        apply_media_draft(&mut view, "/ntfs/picked.mp4".into());
+        let mut worker = synced_view("/ntfs/old.mp4");
+        worker.media_path = "/ntfs/old.mp4".into();
+        refresh_lianli_view(&mut view, &worker);
+        assert_eq!(view.media_path, "/ntfs/picked.mp4");
+
+        worker.staged_media_path = Some("/var/lib/rgb-master/lcd-media/picked.mp4".into());
+        refresh_lianli_view(&mut view, &worker);
+        assert_eq!(
+            view.media_path,
+            "/var/lib/rgb-master/lcd-media/picked.mp4"
+        );
+        assert_eq!(view.media_type, "video");
+    }
+
+    #[test]
+    fn media_type_follows_the_file_extension() {
+        assert_eq!(media_type_from_path("clip.MP4").as_deref(), Some("video"));
+        assert_eq!(media_type_from_path("clip.webm").as_deref(), Some("video"));
+        assert_eq!(media_type_from_path("clip.avi").as_deref(), Some("video"));
+        assert_eq!(media_type_from_path("loop.gif").as_deref(), Some("gif"));
+        assert_eq!(media_type_from_path("still.PNG").as_deref(), Some("image"));
+        assert_eq!(media_type_from_path("still.jpg").as_deref(), Some("image"));
+    }
+
+    #[test]
+    fn portal_file_uris_decode_to_local_paths() {
+        assert_eq!(
+            file_uri_to_path("file:///ntfs/multimediaFiles/videos/clip%20one.mp4").as_deref(),
+            Some("/ntfs/multimediaFiles/videos/clip one.mp4")
+        );
+    }
 }
