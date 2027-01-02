@@ -4,9 +4,11 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
+
+static ENV: OnceLock<Mutex<()>> = OnceLock::new();
 
 struct Fake {
     config: Value,
@@ -264,7 +266,7 @@ fn media_path_change_lands_and_keeps_extra_lcd_entries() {
         let mut state = fake.lock().unwrap();
         state.config["lcds"] = json!([on_disk["lcds"][0].clone()]);
     }
-    let new_path = "/var/tmp/rgb-master-lianli-media/next.mp4";
+    let new_path = "/var/lib/rgb-master/lcd-media/next.mp4";
     apply_aio_patch(
         &socket,
         &AioPatch {
@@ -284,6 +286,36 @@ fn media_path_change_lands_and_keeps_extra_lcd_entries() {
         "off"
     );
     on_disk["lcds"][0]["path"] = json!(new_path);
+}
+
+#[test]
+fn migrates_tmp_media_and_repoints_the_lcd_path() {
+    let _guard = ENV.get_or_init(|| Mutex::new(())).lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lianli.sock");
+    let disk = dir.path().join("config.json");
+    let legacy = dir.path().join("legacy");
+    let dest = dir.path().join("lcd-media");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(legacy.join("clip one.mp4"), b"video").unwrap();
+    let mut on_disk = nick_config();
+    on_disk["lcds"][0]["path"] = json!(legacy.join("clip one.mp4").display().to_string());
+    std::fs::write(&disk, serde_json::to_vec_pretty(&on_disk).unwrap()).unwrap();
+    let fake = spawn_fake_with_disk(socket.clone(), Some(disk));
+    fake.lock().unwrap().config = on_disk;
+    std::env::set_var("RGB_MASTER_LIANLI_MEDIA_DIR", &dest);
+    std::env::set_var("RGB_MASTER_LIANLI_MEDIA_LEGACY_DIR", &legacy);
+    rgb_lianli::migrate_staged_media(&socket).unwrap();
+    std::env::remove_var("RGB_MASTER_LIANLI_MEDIA_DIR");
+    std::env::remove_var("RGB_MASTER_LIANLI_MEDIA_LEGACY_DIR");
+    assert!(dest.join("clip_one.mp4").is_file());
+    let written = fake.lock().unwrap().last_set.clone().unwrap();
+    assert_eq!(
+        written["lcds"][0]["path"],
+        dest.join("clip_one.mp4").display().to_string()
+    );
+    assert_eq!(written["lcds"].as_array().unwrap().len(), 2);
 }
 
 #[test]

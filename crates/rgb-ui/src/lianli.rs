@@ -269,7 +269,7 @@ impl LianLiWorker {
                                         .map(str::to_string)
                                         .or_else(|| {
                                             Some(
-                                                "lianli-daemon cannot read that file. Copy it into managed imports?"
+                                                "lianli-daemon cannot read that file. Copy it to the LCD media folder?"
                                                     .into(),
                                             )
                                         });
@@ -740,9 +740,9 @@ fn draw_lcd(ui: &mut egui::Ui, worker: &LianLiWorker, view: &mut LianLiView) {
         if view.media_offer_copy {
             ui.colored_label(
                 WARN,
-                "User lianli cannot read that file. Copy it into managed imports and play the copy?",
+                "User lianli cannot read that file. Copy it to /var/lib/rgb-master/lcd-media and play the copy?",
             );
-            if ui.button("Copy into imports").clicked() && !view.demo {
+            if ui.button("Copy for LCD").clicked() && !view.demo {
                 worker.import_media(view.media_path.clone());
             }
         }

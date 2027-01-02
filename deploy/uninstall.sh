@@ -29,6 +29,8 @@ if [ "$(id -u)" -eq 0 ]; then
     done < "$stamp"
     rm -f "$stamp"
   fi
+  rm -rf /var/lib/rgb-master/lcd-media
+  rmdir /var/lib/rgb-master >/dev/null 2>&1 || true
   rm -f /usr/local/bin/rgb-masterd /usr/local/bin/rgb-master /usr/local/bin/rgb-master-ui
   rm -f /usr/local/lib/rgb-master/hotplug
   systemctl daemon-reload >/dev/null 2>&1 || true

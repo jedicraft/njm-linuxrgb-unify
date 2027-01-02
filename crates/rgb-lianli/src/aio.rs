@@ -651,35 +651,100 @@ pub fn check_lcd_media(socket: &Path, path: &str, media_type: &str) -> Result<Me
     })
 }
 
-/// Stage a copy the lianli user can read. Never writes the locked
-/// `/var/lib/lianli/media/imports` store; upstream import is a privileged
-/// lianli-control helper, not a daemon IPC method.
+/// Copy media into the persistent directory created by `install.sh --hooks`.
+/// Never writes `/var/lib/lianli/media/imports` or `/var/tmp`.
 pub fn import_lcd_media(socket: &Path, source: &Path) -> Result<PathBuf> {
-    let _ = socket;
+    if let Err(err) = migrate_staged_media(socket) {
+        tracing::debug!(error = %err, "LCD media migration skipped during import");
+    }
     if !source.is_file() {
         return Err(LianLiError::msg(format!(
             "Media file is not readable: {}",
             source.display()
         )));
     }
-    let staging = media_staging_dir();
-    fs::create_dir_all(&staging).map_err(|err| {
+    let staging = writable_media_dir()?;
+    copy_media_file(source, &staging)
+}
+
+/// Move files left in the old `/var/tmp` staging directory and re-point LCD paths.
+pub fn migrate_staged_media(socket: &Path) -> Result<()> {
+    let dest_dir = existing_media_dir()?;
+    let legacy = legacy_media_dir();
+    let mut copied = std::collections::HashMap::new();
+    if legacy.is_dir() {
+        for entry in fs::read_dir(&legacy).map_err(|err| {
+            LianLiError::msg(format!("Could not read {}: {err}", legacy.display()))
+        })? {
+            let entry = entry.map_err(|err| LianLiError::msg(err.to_string()))?;
+            let path = entry.path();
+            if path.is_file() {
+                let dest = copy_media_file(&path, &dest_dir)?;
+                if let Some(name) = path.file_name() {
+                    copied.insert(name.to_string_lossy().into_owned(), dest);
+                }
+            }
+        }
+    }
+    let socket = resolve_lianli_socket(socket);
+    let mut client = LianLiClient::new(&socket);
+    let info = client.daemon_info()?;
+    let mut config = load_config_for_write(&mut client, &info.config_path)?;
+    if !rewrite_legacy_media_paths(&mut config, &legacy, &dest_dir, &copied) {
+        return Ok(());
+    }
+    tracing::info!(
+        from = %legacy.display(),
+        to = %dest_dir.display(),
+        "re-pointed LCD media paths out of temporary staging"
+    );
+    client.set_config(config)
+}
+
+fn media_dir_path() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("RGB_MASTER_LIANLI_MEDIA_DIR") {
+        return PathBuf::from(explicit);
+    }
+    PathBuf::from("/var/lib/rgb-master/lcd-media")
+}
+
+fn existing_media_dir() -> Result<PathBuf> {
+    let dir = media_dir_path();
+    if !dir.is_dir() {
+        return Err(LianLiError::msg(format!(
+            "LCD media directory {} is missing. Run: sudo ./deploy/install.sh --hooks",
+            dir.display()
+        )));
+    }
+    Ok(dir)
+}
+
+fn writable_media_dir() -> Result<PathBuf> {
+    let dir = existing_media_dir()?;
+    let probe = dir.join(".write-probe");
+    fs::write(&probe, b"").map_err(|err| {
         LianLiError::msg(format!(
-            "Could not create media staging directory {}: {err}",
-            staging.display()
+            "LCD media directory {} is not writable ({err}). Run: sudo ./deploy/install.sh --hooks",
+            dir.display()
         ))
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o755));
+    let _ = fs::remove_file(probe);
+    Ok(dir)
+}
+
+fn legacy_media_dir() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("RGB_MASTER_LIANLI_MEDIA_LEGACY_DIR") {
+        return PathBuf::from(explicit);
     }
+    PathBuf::from("/var/tmp/rgb-master-lianli-media")
+}
+
+fn safe_media_name(source: &Path) -> String {
     let name = source
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "media.bin".into());
-    let safe: String = name
-        .chars()
+    name.chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
                 ch
@@ -687,8 +752,16 @@ pub fn import_lcd_media(socket: &Path, source: &Path) -> Result<PathBuf> {
                 '_'
             }
         })
-        .collect();
-    let mut dest = staging.join(&safe);
+        .collect()
+}
+
+fn copy_media_file(source: &Path, staging: &Path) -> Result<PathBuf> {
+    let safe = safe_media_name(source);
+    let dest = staging.join(&safe);
+    if dest.exists() && files_equal(source, &dest) {
+        return Ok(dest);
+    }
+    let mut dest = dest;
     let mut n = 1;
     while dest.exists() {
         dest = staging.join(format!("{n}-{safe}"));
@@ -696,7 +769,7 @@ pub fn import_lcd_media(socket: &Path, source: &Path) -> Result<PathBuf> {
     }
     fs::copy(source, &dest).map_err(|err| {
         LianLiError::msg(format!(
-            "Could not stage media at {}: {err}",
+            "Could not copy media to {}: {err}",
             dest.display()
         ))
     })?;
@@ -708,16 +781,51 @@ pub fn import_lcd_media(socket: &Path, source: &Path) -> Result<PathBuf> {
     tracing::info!(
         source = %source.display(),
         dest = %dest.display(),
-        "staged LCD media for lianli-daemon"
+        "copied LCD media for lianli-daemon"
     );
     Ok(dest)
 }
 
-fn media_staging_dir() -> PathBuf {
-    if let Some(explicit) = std::env::var_os("RGB_MASTER_LIANLI_MEDIA_DIR") {
-        return PathBuf::from(explicit);
+fn files_equal(left: &Path, right: &Path) -> bool {
+    match (fs::metadata(left), fs::metadata(right)) {
+        (Ok(a), Ok(b)) => a.len() == b.len(),
+        _ => false,
     }
-    PathBuf::from("/var/tmp/rgb-master-lianli-media")
+}
+
+fn rewrite_legacy_media_paths(
+    config: &mut Value,
+    legacy: &Path,
+    dest_dir: &Path,
+    copied: &std::collections::HashMap<String, PathBuf>,
+) -> bool {
+    let Some(lcds) = config.get_mut("lcds").and_then(|v| v.as_array_mut()) else {
+        return false;
+    };
+    let mut changed = false;
+    for entry in lcds {
+        let Some(path) = entry.get("path").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !Path::new(path).starts_with(legacy) {
+            continue;
+        }
+        let Some(name) = Path::new(path).file_name() else {
+            continue;
+        };
+        let name = name.to_string_lossy();
+        let next = copied
+            .get(name.as_ref())
+            .cloned()
+            .unwrap_or_else(|| dest_dir.join(safe_media_name(Path::new(path))));
+        if next.is_file() {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("path".into(), json!(next.display().to_string()));
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 pub fn preview_lcd_template(socket: &Path, template_id: &str) -> Result<String> {

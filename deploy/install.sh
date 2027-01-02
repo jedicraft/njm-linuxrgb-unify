@@ -14,7 +14,7 @@ for arg in "$@"; do
     -h|--help)
       echo "Usage: $0 [--hooks] [--cutover]"
       echo "  (no args)  install user daemon, tray service, and launcher"
-      echo "  --hooks    install udev rule and resume hook (root)"
+      echo "  --hooks    install udev rule, resume hook, and LCD media directory (root)"
       echo "  --cutover  disable existing OpenRGB autostart and g810-led after printing the changes"
       exit 0
       ;;
@@ -218,6 +218,26 @@ remove_stale_system_binaries() {
   done
 }
 
+install_lcd_media_dir() {
+  desktop_user="${SUDO_USER:-}"
+  if [ -z "$desktop_user" ] || [ "$desktop_user" = "root" ]; then
+    echo "Skipping LCD media directory: run --hooks with sudo from the desktop user." >&2
+    return 0
+  fi
+  desktop_group="$(id -gn "$desktop_user")"
+  install -d -m 0755 /var/lib/rgb-master
+  install -d -m 2750 /var/lib/rgb-master/lcd-media
+  if getent group lianli >/dev/null 2>&1; then
+    chown "$desktop_user:lianli" /var/lib/rgb-master/lcd-media
+    chmod 2750 /var/lib/rgb-master/lcd-media
+    echo "Created /var/lib/rgb-master/lcd-media owned by $desktop_user, readable by group lianli."
+  else
+    chown "$desktop_user:$desktop_group" /var/lib/rgb-master/lcd-media
+    chmod 0755 /var/lib/rgb-master/lcd-media
+    echo "Created /var/lib/rgb-master/lcd-media. Group lianli was not found, so the directory is world-readable."
+  fi
+}
+
 install_hooks() {
   if [ "$(id -u)" -ne 0 ]; then
     echo "install.sh --hooks must run as root" >&2
@@ -241,6 +261,7 @@ install_hooks() {
   if command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now rgb-master.service rgb-master-resume.service >/dev/null 2>&1 || true
   fi
+  install_lcd_media_dir
   echo "Installed udev hotplug rule, G512 input uaccess rule, and resume hook for user-session daemons."
   echo "User binaries stay in the desktop user's prefix; --hooks does not install /usr/local/bin copies."
   echo "The input rule grants the active seat user read access to the G512/G513 event node only."

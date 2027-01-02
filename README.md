@@ -133,7 +133,7 @@ sudo ./deploy/install.sh --hooks
 
 That enables the systemd **user** units `rgb-master.service` and `rgb-master-tray.service`, starts the daemon, and adds a launcher item. The tray unit is bound to the daemon: stopping the lighting service removes the icon, and starting the service brings it back. Install removes the old `~/.config/autostart/rgb-master-ui.desktop` entry. The daemon launches OpenRGB headless (`--server`) with your OpenRGB config directory and never starts a second instance if OpenRGB is already running. The saved default profile is applied at start, after resume, and on hotplug.
 
-`--hooks` installs the hidraw hotplug rule, the G512/G513 input `uaccess` rule, and the systemd-sleep resume hook so they talk to the user-session socket under `/run/user/<uid>/rgb-master.sock`. It does not install `rgb-master`, `rgb-masterd`, or `rgb-master-ui` into `/usr/local/bin`. Those binaries stay in the desktop user's prefix, and `--hooks` removes stale `/usr/local/bin/rgb-master*` copies left by earlier installers.
+`--hooks` installs the hidraw hotplug rule, the G512/G513 input `uaccess` rule, the systemd-sleep resume hook, and `/var/lib/rgb-master/lcd-media` for LCD files that user `lianli` must keep reading. The media directory is owned by the desktop user who ran sudo and is group-readable by `lianli` when that group exists. It does not install `rgb-master`, `rgb-masterd`, or `rgb-master-ui` into `/usr/local/bin`. Those binaries stay in the desktop user's prefix, and `--hooks` removes stale `/usr/local/bin/rgb-master*` copies left by earlier installers.
 
 The installer does **not** disable existing OpenRGB autostart or `g810-led` services. After rgb-master is working, opt in with:
 

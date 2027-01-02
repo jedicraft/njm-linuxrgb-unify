@@ -46,6 +46,7 @@ pub struct DaemonRuntime {
     persist_dirty: bool,
     persist_after: Option<Instant>,
     openrgb_closed: bool,
+    lcd_media_migrated: bool,
 }
 
 impl DaemonRuntime {
@@ -84,6 +85,7 @@ impl DaemonRuntime {
             persist_dirty: false,
             persist_after: None,
             openrgb_closed: false,
+            lcd_media_migrated: false,
         }
     }
 
@@ -526,6 +528,12 @@ impl DaemonRuntime {
             DaemonRequest::KeyboardStats => DaemonResponse::ok(self.keyboard.snapshot().status),
             DaemonRequest::LianliAio => {
                 let socket = rgb_lianli::resolve_lianli_socket(&self.config.lianli_socket);
+                if !self.lcd_media_migrated {
+                    match rgb_lianli::migrate_staged_media(&socket) {
+                        Ok(()) => self.lcd_media_migrated = true,
+                        Err(err) => tracing::debug!(error = %err, "LCD media migration skipped"),
+                    }
+                }
                 DaemonResponse::ok(rgb_lianli::read_aio_snapshot(&socket))
             }
             DaemonRequest::LianliAioWrite { patch } => {
