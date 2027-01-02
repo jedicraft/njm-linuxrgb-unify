@@ -406,14 +406,20 @@ fn current_aio_brightness(client: &mut LianLiClient, device_id: &str) -> Option<
 fn find_lcd_entry(config: &Value, device_id: &str) -> Option<Value> {
     let lcds = config.get("lcds")?.as_array()?;
     let wanted = strip_hid(device_id);
-    lcds.iter().find_map(|entry| {
+    let matches = |entry: &&Value| {
         let serial = entry.get("serial").and_then(|s| s.as_str()).unwrap_or("");
-        if serial == device_id || strip_hid(serial) == wanted {
-            Some(entry.clone())
-        } else {
-            None
-        }
-    })
+        serial == device_id || strip_hid(serial) == wanted
+    };
+    lcds.iter()
+        .find(|entry| {
+            matches(entry)
+                && entry
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|path| !path.is_empty())
+        })
+        .or_else(|| lcds.iter().find(matches))
+        .cloned()
 }
 
 fn overlay_lcd_fields(entry: &mut Value, setting: &LcdSetting) -> Result<()> {

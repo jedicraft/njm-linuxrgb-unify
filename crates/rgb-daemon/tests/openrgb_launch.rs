@@ -1,7 +1,8 @@
 use rgb_daemon::openrgb_launch::{
     cmdline_is_openrgb_runtime, cmdline_is_openrgb_server, cmdline_looks_like_openrgb,
-    launch_openrgb, openrgb_listening, openrgb_port_bindable, should_restart_managed_launch,
-    stop_managed_openrgb, wait_for_openrgb_launch_slot, OPENRGB_READY_GRACE, OPENRGB_STOP_GRACE,
+    launch_openrgb, openrgb_listening, openrgb_port_bindable, prepare_managed_openrgb_config_in,
+    should_restart_managed_launch, stop_managed_openrgb, wait_for_openrgb_launch_slot,
+    G512_OPENRGB_DETECTORS, OPENRGB_READY_GRACE, OPENRGB_STOP_GRACE,
 };
 use std::fs;
 use std::net::TcpListener;
@@ -142,23 +143,12 @@ fn dying_previous_server_holds_port_then_launch_once() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    drop(listener);
-
-    let holder = dir.path().join("hold_port.py");
-    fs::write(
-        &holder,
-        format!(
-            r#"#!/usr/bin/env python3
-import socket, time
-sock = socket.socket()
-sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-sock.bind(("127.0.0.1", {port}))
-sock.listen(1)
-time.sleep(2)
-"#
-        ),
-    )
-    .unwrap();
+    // Hold the SDK port in-process so the test does not depend on a helper
+    // script surviving long enough for python to open it.
+    let holder_child = thread::spawn(move || {
+        thread::sleep(Duration::from_secs(2));
+        drop(listener);
+    });
 
     let launches = dir.path().join("launches");
     let appimage = dir.path().join("OpenRGB_fake.AppImage");
@@ -203,10 +193,6 @@ PY
     perms.set_mode(0o755);
     fs::set_permissions(&appimage, perms).unwrap();
 
-    let mut holder_child = std::process::Command::new("python3")
-        .arg(&holder)
-        .spawn()
-        .unwrap();
     let listen_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < listen_deadline && !openrgb_listening("127.0.0.1", port) {
         thread::sleep(Duration::from_millis(20));
@@ -228,7 +214,7 @@ PY
     );
 
     let slot_free = wait_for_openrgb_launch_slot(port, &appimage, Duration::from_secs(5), &cancel);
-    let _ = holder_child.wait();
+    let _ = holder_child.join();
     assert!(
         slot_free,
         "launch slot should free after the previous server exits"
@@ -364,4 +350,41 @@ PY
         "OpenRGB stand-in should bind after the port is free"
     );
     assert_eq!(launch_count, 1, "held port must produce exactly one launch");
+}
+
+#[test]
+fn managed_openrgb_config_disables_g512_without_writing_user_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let user = root.path().join("OpenRGB");
+    let managed = root.path().join("rgb-master/openrgb");
+    fs::create_dir_all(&user).unwrap();
+    fs::write(user.join("sizes.ors"), b"zone-sizes").unwrap();
+    fs::write(
+        user.join("OpenRGB.json"),
+        r#"{
+            "Detectors": {
+                "detectors": {
+                    "Logitech G512 RGB": true,
+                    "ENE SMBus DRAM": true
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let before = fs::read_to_string(user.join("OpenRGB.json")).unwrap();
+
+    prepare_managed_openrgb_config_in(Some(&user), &managed).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(user.join("OpenRGB.json")).unwrap(),
+        before,
+        "user OpenRGB.json must stay unchanged"
+    );
+    assert_eq!(fs::read(managed.join("sizes.ors")).unwrap(), b"zone-sizes");
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(managed.join("OpenRGB.json")).unwrap()).unwrap();
+    for name in G512_OPENRGB_DETECTORS {
+        assert_eq!(written["Detectors"]["detectors"][name], false);
+    }
+    assert_eq!(written["Detectors"]["detectors"]["ENE SMBus DRAM"], true);
 }

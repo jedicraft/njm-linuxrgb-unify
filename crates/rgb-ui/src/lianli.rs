@@ -452,7 +452,15 @@ fn tx_check(
         media_type: media_type.to_string(),
     })?;
     if data.get("readable").and_then(|v| v.as_bool()) == Some(true) {
-        let device_id = snapshot.lock().unwrap().snapshot.device_id.clone();
+        let view = snapshot.lock().unwrap();
+        let already = view.snapshot.lcd.as_ref().is_some_and(|lcd| {
+            lcd.path.as_deref() == Some(path) && lcd.media_type == media_type
+        });
+        let device_id = view.snapshot.device_id.clone();
+        drop(view);
+        if already {
+            return Ok(());
+        }
         let written = client.request(&DaemonRequest::LianliAioWrite {
             patch: json!({
                 "device_id": device_id,

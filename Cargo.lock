@@ -2721,7 +2721,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "rgb-coolercontrol",
  "rgb-core",
+ "rgb-g512",
+ "rgb-lianli",
+ "rgb-openrgb",
  "serde",
  "serde_json",
  "tokio",
@@ -2780,6 +2784,21 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.26",
  "tracing",
+]
+
+[[package]]
+name = "rgb-harness"
+version = "0.1.0"
+dependencies = [
+ "rgb-coolercontrol",
+ "rgb-core",
+ "rgb-g512",
+ "rgb-lianli",
+ "rgb-openrgb",
+ "rgb-ui",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

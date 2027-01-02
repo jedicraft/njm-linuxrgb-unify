@@ -35,8 +35,8 @@ impl Client {
 
     pub fn request_raw(&self, request: &DaemonRequest) -> anyhow::Result<DaemonResponse> {
         let stream = UnixStream::connect(&self.socket)?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_read_timeout(Some(Duration::from_secs(25)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(25)))?;
         let mut writer = stream.try_clone()?;
         let mut encoded = serde_json::to_string(request)?;
         encoded.push('\n');

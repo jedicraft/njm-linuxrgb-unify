@@ -1,5 +1,6 @@
 use crate::openrgb_discover::is_ephemeral_mount;
 use rgb_openrgb::OpenRgbClient;
+use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
@@ -9,6 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
+
+/// OpenRGB 1.0rc2 detector names for the G512/G513 LED interfaces.
+/// `046d:c342` is `Logitech G512`; `046d:c33c` is `Logitech G512 RGB`.
+pub const G512_OPENRGB_DETECTORS: &[&str] = &["Logitech G512", "Logitech G512 RGB"];
+
+static MANAGED_CONFIG_LOCK: Mutex<()> = Mutex::new(());
 
 /// OpenRGB 1.0rc2 can take 12–25 s to finish HID/I2C detection and bind the SDK.
 /// A live launch is never killed just because the port is not ready yet.
@@ -188,6 +195,83 @@ pub fn user_openrgb_config_dir() -> Option<PathBuf> {
     None
 }
 
+/// Dedicated config directory for the OpenRGB instance rgb-masterd launches.
+/// Paths come from `RGB_MASTER_OPENRGB_CONFIG`, then XDG, then `$HOME/.config`.
+pub fn managed_openrgb_config_dir() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("RGB_MASTER_OPENRGB_CONFIG") {
+        if !explicit.is_empty() {
+            return Some(PathBuf::from(explicit));
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("rgb-master/openrgb"));
+        }
+    }
+    effective_home().map(|home| home.join(".config/rgb-master/openrgb"))
+}
+
+/// Build the managed OpenRGB config: copy `sizes.ors` and other settings from
+/// the user's OpenRGB directory, then disable the G512 detectors in this copy.
+/// The user's own `OpenRGB.json` is never written.
+pub fn prepare_managed_openrgb_config() -> anyhow::Result<PathBuf> {
+    let managed = managed_openrgb_config_dir()
+        .ok_or_else(|| anyhow::anyhow!("could not resolve a managed OpenRGB config directory"))?;
+    let user = user_openrgb_config_dir();
+    prepare_managed_openrgb_config_in(user.as_deref(), &managed)?;
+    Ok(managed)
+}
+
+/// Same as [`prepare_managed_openrgb_config`], with explicit directories for tests.
+pub fn prepare_managed_openrgb_config_in(
+    user_dir: Option<&Path>,
+    managed_dir: &Path,
+) -> anyhow::Result<()> {
+    let _guard = MANAGED_CONFIG_LOCK.lock().unwrap();
+    fs::create_dir_all(managed_dir)?;
+    if let Some(user_dir) = user_dir {
+        let sizes = user_dir.join("sizes.ors");
+        if sizes.is_file() {
+            fs::copy(&sizes, managed_dir.join("sizes.ors"))?;
+        }
+    }
+    let mut settings = json!({});
+    if let Some(user_dir) = user_dir {
+        let user_settings = user_dir.join("OpenRGB.json");
+        if user_settings.is_file() {
+            if let Ok(raw) = fs::read_to_string(&user_settings) {
+                if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+                    settings = value;
+                }
+            }
+        }
+    }
+    disable_g512_detectors(&mut settings);
+    let encoded = serde_json::to_vec_pretty(&settings)?;
+    fs::write(managed_dir.join("OpenRGB.json"), encoded)?;
+    Ok(())
+}
+
+fn disable_g512_detectors(settings: &mut Value) {
+    if !settings.is_object() {
+        *settings = json!({});
+    }
+    let root = settings.as_object_mut().expect("settings object");
+    let detectors = root.entry("Detectors").or_insert_with(|| json!({}));
+    if !detectors.is_object() {
+        *detectors = json!({});
+    }
+    let detectors = detectors.as_object_mut().expect("Detectors object");
+    let map = detectors.entry("detectors").or_insert_with(|| json!({}));
+    if !map.is_object() {
+        *map = json!({});
+    }
+    let map = map.as_object_mut().expect("detectors map");
+    for name in G512_OPENRGB_DETECTORS {
+        map.insert((*name).to_string(), Value::Bool(false));
+    }
+}
+
 fn effective_home() -> Option<PathBuf> {
     if let Ok(sudo_user) = std::env::var("SUDO_USER") {
         if !sudo_user.is_empty() && sudo_user != "root" {
@@ -228,8 +312,9 @@ pub struct ManagedOpenRgb {
 }
 
 /// Launch OpenRGB from a resolved binary or AppImage, never a `/tmp/.mount_OpenRG*` leftover.
-/// `--config` points at the invoking user's OpenRGB directory so saved ARGB zone
-/// sizes (`sizes.ors`) and detector settings stay in place.
+/// `--config` points at a dedicated rgb-master directory so saved ARGB zone
+/// sizes (`sizes.ors`) stay in place and the G512 detectors stay disabled
+/// without rewriting the user's OpenRGB GUI settings.
 pub fn launch_openrgb(binary: &Path, port: u16) -> anyhow::Result<ManagedOpenRgb> {
     if !binary.exists() {
         anyhow::bail!("OpenRGB executable not found at {}", binary.display());
@@ -263,11 +348,8 @@ pub fn launch_openrgb(binary: &Path, port: u16) -> anyhow::Result<ManagedOpenRgb
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    if let Some(config_dir) = user_openrgb_config_dir() {
-        if config_dir.is_dir() {
-            command.arg("--config").arg(&config_dir);
-        }
-    }
+    let config_dir = prepare_managed_openrgb_config()?;
+    command.arg("--config").arg(&config_dir);
     // Keep the AppImage runtime and AppRun.wrapped in one process group so
     // daemon stop can tear the whole server tree down.
     command.process_group(0);
@@ -361,7 +443,8 @@ impl ManagedOpenRgb {
 }
 
 fn latest_openrgb_log_has_bind_error() -> bool {
-    let Some(dir) = user_openrgb_config_dir() else {
+    let dir = managed_openrgb_config_dir().or_else(user_openrgb_config_dir);
+    let Some(dir) = dir else {
         return false;
     };
     let logs = dir.join("logs");

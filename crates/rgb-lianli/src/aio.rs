@@ -446,8 +446,10 @@ pub fn apply_aio_patch(socket: &Path, patch: &AioPatch) -> Result<AioSnapshot> {
         tracing::info!("skipping identical lianli write");
         return read_snapshot_inner(&mut client);
     }
-    if lcd_changed && !aio_changed {
+    if lcd_changed || aio_changed {
         wait_for_media_idle(&mut client)?;
+    }
+    if lcd_changed && !aio_changed {
         let live_lcds = live
             .get("lcds")
             .and_then(|v| v.as_array())
@@ -471,7 +473,6 @@ pub fn apply_aio_patch(socket: &Path, patch: &AioPatch) -> Result<AioSnapshot> {
         } else {
             return Err(LianLiError::msg("No LCD entry matches this AIO"));
         }
-        wait_for_media_idle(&mut client)?;
     } else if aio_changed || lcd_changed {
         // AIO pump/fan, rotation, theme, and colours have no narrower IPC
         // method in lian-li-linux 1.1.6. The upstream GUI saves them with SetConfig.
@@ -520,8 +521,9 @@ fn wait_for_media_idle(client: &mut LianLiClient) -> Result<()> {
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
-            tracing::warn!("LCD media swap did not finish before the next write");
-            return Ok(());
+            return Err(LianLiError::msg(
+                "LCD media is still preparing; wait for the panel to finish before the next write",
+            ));
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }

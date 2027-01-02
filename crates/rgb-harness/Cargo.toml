@@ -1,0 +1,21 @@
+[package]
+name = "rgb-harness"
+description = "Hardware-free fakes, recorders, and scenario checks for rgb-master"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+rgb-core = { workspace = true }
+rgb-openrgb = { workspace = true }
+rgb-lianli = { workspace = true }
+rgb-g512 = { workspace = true }
+rgb-coolercontrol = { workspace = true }
+rgb-ui = { path = "../rgb-ui" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
