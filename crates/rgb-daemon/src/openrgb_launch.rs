@@ -306,6 +306,7 @@ pub struct ManagedOpenRgb {
     pub pgid: u32,
     pub binary: PathBuf,
     pub launched_at: Instant,
+    launched_wall: std::time::SystemTime,
     known_pids: Vec<u32>,
     stderr_tail: Arc<Mutex<Vec<String>>>,
     exit_logged: bool,
@@ -375,6 +376,7 @@ pub fn launch_openrgb(binary: &Path, port: u16) -> anyhow::Result<ManagedOpenRgb
         pgid,
         binary: path,
         launched_at: Instant::now(),
+        launched_wall: std::time::SystemTime::now(),
         known_pids: Vec::new(),
         stderr_tail,
         exit_logged: false,
@@ -421,6 +423,15 @@ impl ManagedOpenRgb {
         self.stderr_tail.lock().unwrap().join("\n")
     }
 
+    /// Give the stderr helper a moment to copy the child's last lines. A FUSE
+    /// failure can otherwise be classified before its message arrives.
+    pub fn wait_for_exit_output(&self) {
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while self.stderr_text().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     pub fn exited_with_bind_error(&self) -> bool {
         let text = self.stderr_text();
         // A FUSE mount failure can exit before OpenRGB writes a new log. An
@@ -432,7 +443,7 @@ impl ManagedOpenRgb {
         if lower.contains("could not bind") || lower.contains("already being used") {
             return true;
         }
-        latest_openrgb_log_has_bind_error(self.launched_for())
+        latest_openrgb_log_has_bind_error(self.launched_wall)
     }
 
     /// Log the direct child's exit status once. AppImage runtimes often exit
@@ -452,7 +463,7 @@ impl ManagedOpenRgb {
     }
 }
 
-fn latest_openrgb_log_has_bind_error(launched_for: Duration) -> bool {
+fn latest_openrgb_log_has_bind_error(launched_wall: std::time::SystemTime) -> bool {
     let dir = managed_openrgb_config_dir().or_else(user_openrgb_config_dir);
     let Some(dir) = dir else {
         return false;
@@ -474,7 +485,7 @@ fn latest_openrgb_log_has_bind_error(launched_for: Duration) -> bool {
     let Some((modified, path)) = newest else {
         return false;
     };
-    if !log_belongs_to_launch(modified, launched_for) {
+    if !log_belongs_to_launch(modified, launched_wall) {
         return false;
     }
     let Ok(text) = fs::read_to_string(path) else {
@@ -490,13 +501,13 @@ fn latest_openrgb_log_has_bind_error(launched_for: Duration) -> bool {
     tail.contains("could not bind") || tail.contains("already being used")
 }
 
-/// True when the log was written during this launch, allowing a couple of
-/// seconds of clock skew. An older log is from a previous OpenRGB process.
-pub fn log_belongs_to_launch(modified: std::time::SystemTime, launched_for: Duration) -> bool {
-    let Ok(age) = modified.elapsed() else {
-        return true;
-    };
-    age <= launched_for.saturating_add(Duration::from_secs(2))
+/// True when the log was written at or after this launch started. A log from
+/// the previous process, even one written a second earlier, is ignored.
+pub fn log_belongs_to_launch(
+    modified: std::time::SystemTime,
+    launched_wall: std::time::SystemTime,
+) -> bool {
+    modified >= launched_wall
 }
 
 fn log_openrgb_exit(pid: u32, status: ExitStatus, stderr: &str) {

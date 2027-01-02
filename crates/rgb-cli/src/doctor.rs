@@ -348,7 +348,10 @@ fn openrgb_appimage_blocked(since: Option<&str>, sdk_up: bool) -> Option<String>
 
 fn launch_reason_is_fuse(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
-    lower.contains("fuse") || lower.contains("nonewprivileges")
+    lower.contains("failed to mount (fuse)")
+        || lower.contains("cannot mount appimage")
+        || lower.contains("please check your fuse")
+        || (lower.contains("nonewprivileges") && lower.contains("fusermount"))
 }
 
 fn openrgb_launch_gave_up(socket: &Path) -> bool {
@@ -1145,6 +1148,9 @@ lianli-aio-write applied path=Some(\"/media/one.mp4\")
         let fuse = "OpenRGB AppImage failed to mount (FUSE). NoNewPrivileges on rgb-master.service blocks the setuid fusermount helper.";
         assert!(launch_reason_is_fuse(fuse));
         assert!(!launch_reason_gave_up(fuse));
+        assert!(!launch_reason_is_fuse(
+            "OpenRGB launch failed: error while loading shared libraries: libfuse.so.2"
+        ));
     }
 
     #[test]

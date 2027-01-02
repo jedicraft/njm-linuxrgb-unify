@@ -179,11 +179,11 @@ exit 1
 
 #[test]
 fn bind_error_log_from_a_previous_launch_is_ignored() {
-    let launched_for = Duration::from_secs(1);
-    let stale = std::time::SystemTime::now() - Duration::from_secs(30);
-    let current = std::time::SystemTime::now();
-    assert!(!log_belongs_to_launch(stale, launched_for));
-    assert!(log_belongs_to_launch(current, launched_for));
+    let launched = std::time::SystemTime::now();
+    let stale = launched - Duration::from_secs(1);
+    let current = launched + Duration::from_millis(10);
+    assert!(!log_belongs_to_launch(stale, launched));
+    assert!(log_belongs_to_launch(current, launched));
 }
 
 #[test]

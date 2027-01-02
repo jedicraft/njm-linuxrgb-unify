@@ -219,6 +219,7 @@ async fn supervise_openrgb(
                     continue;
                 }
                 let lived = managed.launched_for();
+                managed.wait_for_exit_output();
                 let stderr = managed.stderr_text();
                 let bind_error = managed.exited_with_bind_error();
                 if bind_error {
