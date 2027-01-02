@@ -422,11 +422,17 @@ impl ManagedOpenRgb {
     }
 
     pub fn exited_with_bind_error(&self) -> bool {
-        let text = self.stderr_text().to_ascii_lowercase();
-        if text.contains("could not bind") || text.contains("already being used") {
+        let text = self.stderr_text();
+        // A FUSE mount failure can exit before OpenRGB writes a new log. An
+        // older bind-error log must not hide that crash from the relaunch stop.
+        if detail_looks_like_fuse_failure(&text) {
+            return false;
+        }
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("could not bind") || lower.contains("already being used") {
             return true;
         }
-        latest_openrgb_log_has_bind_error()
+        latest_openrgb_log_has_bind_error(self.launched_for())
     }
 
     /// Log the direct child's exit status once. AppImage runtimes often exit
@@ -446,7 +452,7 @@ impl ManagedOpenRgb {
     }
 }
 
-fn latest_openrgb_log_has_bind_error() -> bool {
+fn latest_openrgb_log_has_bind_error(launched_for: Duration) -> bool {
     let dir = managed_openrgb_config_dir().or_else(user_openrgb_config_dir);
     let Some(dir) = dir else {
         return false;
@@ -465,9 +471,12 @@ fn latest_openrgb_log_has_bind_error() -> bool {
             newest = Some((modified, path));
         }
     }
-    let Some((_, path)) = newest else {
+    let Some((modified, path)) = newest else {
         return false;
     };
+    if !log_belongs_to_launch(modified, launched_for) {
+        return false;
+    }
     let Ok(text) = fs::read_to_string(path) else {
         return false;
     };
@@ -479,6 +488,15 @@ fn latest_openrgb_log_has_bind_error() -> bool {
         .join("\n")
         .to_ascii_lowercase();
     tail.contains("could not bind") || tail.contains("already being used")
+}
+
+/// True when the log was written during this launch, allowing a couple of
+/// seconds of clock skew. An older log is from a previous OpenRGB process.
+pub fn log_belongs_to_launch(modified: std::time::SystemTime, launched_for: Duration) -> bool {
+    let Ok(age) = modified.elapsed() else {
+        return true;
+    };
+    age <= launched_for.saturating_add(Duration::from_secs(2))
 }
 
 fn log_openrgb_exit(pid: u32, status: ExitStatus, stderr: &str) {

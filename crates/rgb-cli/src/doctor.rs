@@ -77,7 +77,7 @@ fn collect(socket: Option<PathBuf>, since: Option<String>, verbose: bool) -> Vec
     let (openrgb, openrgb_starting) = check_openrgb(&socket, since.as_deref());
     let sdk_up = openrgb.level == Level::Pass;
     findings.push(openrgb);
-    if let Some(appimage) = check_openrgb_appimage(since.as_deref(), sdk_up) {
+    if let Some(appimage) = check_openrgb_appimage(&socket, since.as_deref(), sdk_up) {
         findings.push(appimage);
     }
     findings.extend(check_devices(&socket, openrgb_starting));
@@ -217,8 +217,9 @@ fn check_openrgb(socket: &Path, since: Option<&str>) -> (Finding, bool) {
         Err(err) => {
             // A FUSE/NoNewPrivileges failure is not a slow start. Do not wait
             // out the startup window and hide the one-line fix.
-            let launch_blocked =
-                openrgb_appimage_blocked(since, false).is_some() || openrgb_launch_gave_up(socket);
+            let launch_blocked = openrgb_appimage_blocked(since, false).is_some()
+                || openrgb_launch_gave_up(socket)
+                || daemon_reports_current_fuse_failure(socket);
             if !launch_blocked && openrgb_starting(socket) {
                 let deadline = std::time::Instant::now() + Duration::from_secs(8);
                 while std::time::Instant::now() < deadline {
@@ -286,7 +287,7 @@ fn openrgb_sdk_fix(socket: &Path, since: Option<&str>) -> String {
     "start OpenRGB with --server, or start rgb-master.service so it can launch OpenRGB".to_string()
 }
 
-fn check_openrgb_appimage(since: Option<&str>, sdk_up: bool) -> Option<Finding> {
+fn check_openrgb_appimage(socket: &Path, since: Option<&str>, sdk_up: bool) -> Option<Finding> {
     if sdk_up {
         if user_unit_no_new_privileges() {
             return Some(warn(
@@ -297,8 +298,27 @@ fn check_openrgb_appimage(since: Option<&str>, sdk_up: bool) -> Option<Finding> 
         }
         return None;
     }
-    let blocked = openrgb_appimage_blocked(since, false)?;
-    Some(fail("OpenRGB AppImage", blocked, openrgb_nnp_fix()))
+    if let Some(blocked) = openrgb_appimage_blocked(since, false) {
+        return Some(fail("OpenRGB AppImage", blocked, openrgb_nnp_fix()));
+    }
+    if daemon_reports_current_fuse_failure(socket) {
+        return Some(fail(
+            "OpenRGB AppImage",
+            "OpenRGB AppImage failed with a FUSE mount error (Cannot mount AppImage)",
+            openrgb_nnp_fix(),
+        ));
+    }
+    None
+}
+
+/// The daemon publishes a FUSE reason after a failed launch and clears it when
+/// the next launch starts. A current reason with no live OpenRGB process is an
+/// active failure, even if the journal line was missed.
+fn daemon_reports_current_fuse_failure(socket: &Path) -> bool {
+    if openrgb_process_alive() {
+        return false;
+    }
+    daemon_openrgb_reason(socket).is_some_and(|reason| launch_reason_is_fuse(&reason))
 }
 
 fn openrgb_appimage_blocked(since: Option<&str>, sdk_up: bool) -> Option<String> {
@@ -1118,6 +1138,13 @@ lianli-aio-write applied path=Some(\"/media/one.mp4\")
             .detail
             .to_ascii_lowercase()
             .contains("stop the wine"));
+    }
+
+    #[test]
+    fn current_fuse_reason_is_distinct_from_a_finished_crash_loop() {
+        let fuse = "OpenRGB AppImage failed to mount (FUSE). NoNewPrivileges on rgb-master.service blocks the setuid fusermount helper.";
+        assert!(launch_reason_is_fuse(fuse));
+        assert!(!launch_reason_gave_up(fuse));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use rgb_daemon::openrgb_launch::{
     cmdline_is_openrgb_runtime, cmdline_is_openrgb_server, cmdline_looks_like_openrgb,
-    launch_openrgb, openrgb_listening, openrgb_port_bindable, prepare_managed_openrgb_config_in,
-    should_restart_managed_launch, stop_managed_openrgb, wait_for_openrgb_launch_slot,
+    launch_openrgb, log_belongs_to_launch, openrgb_listening, openrgb_port_bindable,
+    prepare_managed_openrgb_config_in, should_restart_managed_launch, stop_managed_openrgb,
+    wait_for_openrgb_launch_slot,
     OpenRgbCrashLoop, G512_OPENRGB_DETECTORS, OPENRGB_BACKOFF_CAP, OPENRGB_BACKOFF_START,
     OPENRGB_MAX_QUICK_FAILURES, OPENRGB_QUICK_FAILURE_WINDOW, OPENRGB_READY_GRACE,
     OPENRGB_STOP_GRACE,
@@ -174,6 +175,15 @@ exit 1
     assert!(crash.gave_up());
     let reason = crash.reason().unwrap_or_default();
     assert!(reason.contains("FUSE"), "{reason}");
+}
+
+#[test]
+fn bind_error_log_from_a_previous_launch_is_ignored() {
+    let launched_for = Duration::from_secs(1);
+    let stale = std::time::SystemTime::now() - Duration::from_secs(30);
+    let current = std::time::SystemTime::now();
+    assert!(!log_belongs_to_launch(stale, launched_for));
+    assert!(log_belongs_to_launch(current, launched_for));
 }
 
 #[test]
