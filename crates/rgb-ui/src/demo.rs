@@ -108,7 +108,7 @@ pub fn demo_cooling_snapshot() -> CoolingSnapshot {
             fan(
                 "nct6798",
                 "fan1",
-                "CPU Fan",
+                "fan1",
                 Some(980),
                 Some(42.0),
                 Some(42),
@@ -117,16 +117,16 @@ pub fn demo_cooling_snapshot() -> CoolingSnapshot {
             fan(
                 "nct6798",
                 "fan2",
-                "Front Intake",
-                Some(0),
-                Some(0.0),
+                "CPU Fan",
+                Some(2250),
+                Some(55.0),
                 None,
                 Some("0"),
             ),
             fan(
                 "nct6798",
                 "fan3",
-                "Rear Exhaust",
+                "fan3",
                 Some(740),
                 Some(35.0),
                 None,
@@ -143,22 +143,27 @@ pub fn demo_cooling_snapshot() -> CoolingSnapshot {
             ),
             fan(
                 "nct6798",
-                "fan7",
-                "Pump",
-                Some(2650),
-                Some(100.0),
-                Some(100),
-                None,
-            ),
-            fan(
-                "galahad",
-                "pump",
-                "AIO Pump",
-                Some(2480),
-                Some(90.0),
+                "fan5",
+                "fan5",
+                Some(0),
+                Some(0.0),
                 None,
                 Some("0"),
             ),
+            {
+                let mut pump = fan(
+                    "nct6798",
+                    "fan7",
+                    "AIO Pump",
+                    Some(2480),
+                    Some(100.0),
+                    None,
+                    Some("0"),
+                );
+                pump.pump = true;
+                pump.locked_automatic = true;
+                pump
+            },
             fan("gpu", "fan1", "GPU Fan", Some(0), Some(0.0), None, None),
         ],
         temps: large_demo_temps(),
@@ -235,6 +240,7 @@ fn fan(
         }),
         owned_profile: None,
         pump: false,
+        locked_automatic: false,
     }
 }
 

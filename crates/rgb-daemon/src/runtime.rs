@@ -524,6 +524,54 @@ impl DaemonRuntime {
                 Err(err) => DaemonResponse::error(err.to_string()),
             },
             DaemonRequest::KeyboardStats => DaemonResponse::ok(self.keyboard.snapshot().status),
+            DaemonRequest::LianliAio => {
+                let socket = rgb_lianli::resolve_lianli_socket(&self.config.lianli_socket);
+                DaemonResponse::ok(rgb_lianli::read_aio_snapshot(&socket))
+            }
+            DaemonRequest::LianliAioWrite { patch } => {
+                match serde_json::from_value::<rgb_lianli::AioPatch>(patch) {
+                    Ok(patch) => {
+                        let socket = rgb_lianli::resolve_lianli_socket(&self.config.lianli_socket);
+                        match rgb_lianli::apply_aio_patch(&socket, &patch) {
+                            Ok(snapshot) => DaemonResponse::ok(snapshot),
+                            Err(err) => DaemonResponse::error(err.to_string()),
+                        }
+                    }
+                    Err(err) => DaemonResponse::error(format!("invalid AIO patch: {err}")),
+                }
+            }
+            DaemonRequest::LianliCheckMedia { path, media_type } => {
+                let socket = rgb_lianli::resolve_lianli_socket(&self.config.lianli_socket);
+                match rgb_lianli::check_lcd_media(&socket, &path, &media_type) {
+                    Ok(access) => DaemonResponse::ok(access),
+                    Err(err) => DaemonResponse::error(err.to_string()),
+                }
+            }
+            DaemonRequest::LianliImportMedia { path } => {
+                let socket = rgb_lianli::resolve_lianli_socket(&self.config.lianli_socket);
+                match rgb_lianli::import_lcd_media(&socket, std::path::Path::new(&path)) {
+                    Ok(dest) => DaemonResponse::ok(serde_json::json!({
+                        "path": dest.display().to_string()
+                    })),
+                    Err(err) => DaemonResponse::error(err.to_string()),
+                }
+            }
+            DaemonRequest::LianliPreview { template_id } => {
+                let socket = rgb_lianli::resolve_lianli_socket(&self.config.lianli_socket);
+                match rgb_lianli::preview_lcd_template(&socket, &template_id) {
+                    Ok(jpeg_base64) => {
+                        DaemonResponse::ok(serde_json::json!({ "jpeg_base64": jpeg_base64 }))
+                    }
+                    Err(err) => DaemonResponse::error(err.to_string()),
+                }
+            }
+            DaemonRequest::LianliRetryMedia => {
+                let socket = rgb_lianli::resolve_lianli_socket(&self.config.lianli_socket);
+                match rgb_lianli::retry_lcd_media(&socket) {
+                    Ok(()) => DaemonResponse::ok(serde_json::json!({ "retried": true })),
+                    Err(err) => DaemonResponse::error(err.to_string()),
+                }
+            }
         }
     }
 

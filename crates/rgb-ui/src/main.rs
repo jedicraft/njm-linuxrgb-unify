@@ -42,7 +42,7 @@ struct Args {
     /// Open the Cooling tab.
     #[arg(long, default_value_t = false)]
     cooling: bool,
-    /// Screenshot view: dashboard, lighting, device, cooling, or curve.
+    /// Screenshot view: dashboard, lighting, device, cooling, curve, temperatures, or lianli.
     #[arg(long)]
     screenshot_view: Option<String>,
     /// Screenshot window size as WIDTHxHEIGHT, for example 1024x740.
@@ -441,6 +441,8 @@ fn run_window(
                 app::AppTab::Cooling
             } else if matches!(parsed_view, Some(app::ScreenshotView::Temperatures)) {
                 app::AppTab::Temperatures
+            } else if matches!(parsed_view, Some(app::ScreenshotView::LianLi)) {
+                app::AppTab::LianLi
             } else if matches!(
                 parsed_view,
                 Some(app::ScreenshotView::Lighting | app::ScreenshotView::Device)

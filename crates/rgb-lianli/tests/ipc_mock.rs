@@ -216,6 +216,12 @@ fn method_name(request: &IpcRequest) -> &'static str {
         IpcRequest::SetLcdMedia { .. } => "SetLcdMedia",
         IpcRequest::SetLcdBrightness { .. } => "SetLcdBrightness",
         IpcRequest::SetRgbConfig { .. } => "SetRgbConfig",
+        IpcRequest::SetConfig { .. } => "SetConfig",
+        IpcRequest::ListSensors => "ListSensors",
+        IpcRequest::GetLcdTemplates => "GetLcdTemplates",
+        IpcRequest::CheckMediaAccess { .. } => "CheckMediaAccess",
+        IpcRequest::RenderTemplatePreview { .. } => "RenderTemplatePreview",
+        IpcRequest::RetryMedia => "RetryMedia",
     }
 }
 

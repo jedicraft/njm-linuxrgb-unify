@@ -1,0 +1,241 @@
+use rgb_lianli::protocol::{IpcRequest, IpcResponse};
+use rgb_lianli::{apply_aio_patch, pump_floor_percent, AioPatch, SpeedWrite};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+struct Fake {
+    config: Value,
+    last_set: Option<Value>,
+}
+
+fn nick_config() -> Value {
+    json!({
+        "turn_off_lcds_on_shutdown": true,
+        "default_fps": 30.0,
+        "lcds": [
+            {
+                "serial": "hid:0416:7395:1-10.1",
+                "type": "video",
+                "path": "/mnt/media/loop.mp4",
+                "fps": 30.0,
+                "orientation": 0.0
+            },
+            {
+                "serial": "hid:0416:7395:1-10.1",
+                "type": "color",
+                "rgb": [0, 0, 0]
+            }
+        ],
+        "aio": {
+            "hid:0416:7395:1-10.1": {
+                "pump_target_rpm": "off",
+                "fan_speeds": ["off", "off", "off", "off"],
+                "theme_index": 0,
+                "brightness": 46,
+                "rotation": 0,
+                "loop_interval": 3,
+                "str_color": [90, 35, 120, 255],
+                "val_color": [90, 35, 120, 255],
+                "unit_color": [255, 255, 255, 255]
+            }
+        },
+        "rgb": { "enabled": true, "devices": [] },
+        "fan_curves": [{ "name": "keep-me", "curve": [[30.0, 40.0]] }]
+    })
+}
+
+fn spawn_fake(socket: PathBuf) -> Arc<Mutex<Fake>> {
+    let state = Arc::new(Mutex::new(Fake {
+        config: nick_config(),
+        last_set: None,
+    }));
+    let thread_state = state.clone();
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            let value: Value = serde_json::from_str(line.trim()).unwrap_or(json!({}));
+            let method = value.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let inner = if method == "Guarded" {
+                value
+                    .get("params")
+                    .and_then(|p| p.get("request"))
+                    .cloned()
+                    .unwrap_or(json!({}))
+            } else {
+                value.clone()
+            };
+            let inner_method = inner.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let response = handle(inner_method, inner.get("params"), &thread_state);
+            let mut encoded = serde_json::to_string(&response).unwrap();
+            encoded.push('\n');
+            let _ = stream.write_all(encoded.as_bytes());
+        }
+    });
+    thread::sleep(Duration::from_millis(30));
+    state
+}
+
+fn handle(method: &str, params: Option<&Value>, state: &Arc<Mutex<Fake>>) -> IpcResponse {
+    match method {
+        "GetDaemonInfo" => IpcResponse::Ok {
+            data: json!({
+                "version": "1.1.6",
+                "protocol_version": 1,
+                "instance_id": "test-instance",
+                "pid": 42,
+                "mode": "system",
+                "config_path": "/var/lib/lianli/config.json",
+                "capabilities": ["guarded_writes"]
+            }),
+        },
+        "ListDevices" => IpcResponse::Ok {
+            data: json!([{
+                "device_id": "hid:0416:7395:1-10.1",
+                "name": "Galahad II Vision AIO",
+                "serial": "hid:0416:7395:1-10.1",
+                "vid": 1046,
+                "pid": 29589,
+                "has_lcd": true,
+                "has_rgb": true,
+                "has_fan": true,
+                "has_pump": true,
+                "has_pump_control": true,
+                "fan_count": 1
+            }]),
+        },
+        "GetConfig" => IpcResponse::Ok {
+            data: state.lock().unwrap().config.clone(),
+        },
+        "GetTelemetry" => IpcResponse::Ok {
+            data: json!({
+                "fan_rpms": { "hid:0416:7395:1-10.1": [1180, 2460] },
+                "coolant_temps": { "hid:0416:7395:1-10.1": 32.4 },
+                "streaming_active": true
+            }),
+        },
+        "GetLcdTemplates" | "ListSensors" => IpcResponse::Ok { data: json!([]) },
+        "SetConfig" => {
+            let config = params
+                .and_then(|p| p.get("config"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let mut fake = state.lock().unwrap();
+            fake.last_set = Some(config.clone());
+            fake.config = config;
+            IpcResponse::Ok { data: json!(null) }
+        }
+        "SetLcdBrightness" => IpcResponse::Ok { data: json!(null) },
+        _ => IpcResponse::Ok { data: json!(null) },
+    }
+}
+
+#[test]
+fn read_modify_write_changes_only_requested_aio_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lianli.sock");
+    let fake = spawn_fake(socket.clone());
+    let snapshot = apply_aio_patch(
+        &socket,
+        &AioPatch {
+            device_id: "hid:0416:7395:1-10.1".into(),
+            brightness: Some(50),
+            ..AioPatch::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(snapshot.lcd.as_ref().unwrap().brightness, 50);
+    let written = fake.lock().unwrap().last_set.clone().unwrap();
+    let aio = &written["aio"]["hid:0416:7395:1-10.1"];
+    assert_eq!(aio["brightness"], 50);
+    assert_eq!(aio["pump_target_rpm"], "off");
+    assert_eq!(aio["fan_speeds"], json!(["off", "off", "off", "off"]));
+    assert_eq!(aio["theme_index"], 0);
+    assert_eq!(aio["str_color"], json!([90, 35, 120, 255]));
+    assert_eq!(written["lcds"].as_array().unwrap().len(), 2);
+    assert_eq!(written["lcds"][1]["type"], "color");
+    assert_eq!(written["fan_curves"][0]["name"], "keep-me");
+    assert_eq!(written["rgb"]["enabled"], true);
+}
+
+#[test]
+fn concurrent_gui_fields_survive_a_later_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lianli.sock");
+    let fake = spawn_fake(socket.clone());
+    {
+        let mut state = fake.lock().unwrap();
+        state.config["aio"]["hid:0416:7395:1-10.1"]["theme_index"] = json!(4);
+        state.config["aio"]["hid:0416:7395:1-10.1"]["rotation"] = json!(2);
+    }
+    apply_aio_patch(
+        &socket,
+        &AioPatch {
+            device_id: "hid:0416:7395:1-10.1".into(),
+            fans: Some(SpeedWrite::Fixed { percent: 40 }),
+            ..AioPatch::default()
+        },
+    )
+    .unwrap();
+    let written = fake.lock().unwrap().last_set.clone().unwrap();
+    let aio = &written["aio"]["hid:0416:7395:1-10.1"];
+    assert_eq!(aio["theme_index"], 4);
+    assert_eq!(aio["rotation"], 2);
+    assert_eq!(aio["fan_speeds"][0], json!(102));
+    assert_eq!(aio["fan_speeds"][1], "off");
+    assert_eq!(aio["pump_target_rpm"], "off");
+}
+
+#[test]
+fn pump_floor_rejects_speeds_below_vision_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lianli.sock");
+    let fake = spawn_fake(socket.clone());
+    let err = apply_aio_patch(
+        &socket,
+        &AioPatch {
+            device_id: "hid:0416:7395:1-10.1".into(),
+            pump: Some(SpeedWrite::Fixed { percent: 10 }),
+            ..AioPatch::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("20%"));
+    assert!(fake.lock().unwrap().last_set.is_none());
+    assert_eq!(pump_floor_percent(0x7395), 20);
+
+    apply_aio_patch(
+        &socket,
+        &AioPatch {
+            device_id: "hid:0416:7395:1-10.1".into(),
+            pump: Some(SpeedWrite::Automatic),
+            ..AioPatch::default()
+        },
+    )
+    .unwrap();
+    let written = fake.lock().unwrap().last_set.clone().unwrap();
+    assert_eq!(
+        written["aio"]["hid:0416:7395:1-10.1"]["pump_target_rpm"],
+        "off"
+    );
+}
+
+#[test]
+fn unused_ipc_request_variants_round_trip() {
+    let request = IpcRequest::SetConfig {
+        config: json!({"aio": {}}),
+    };
+    let encoded = serde_json::to_value(&request).unwrap();
+    assert_eq!(encoded["method"], "SetConfig");
+}

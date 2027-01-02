@@ -1,8 +1,9 @@
 use eframe::egui::{self, RichText};
 use rgb_ui::{
-    demo_cooling_snapshot, demo_ui_state, draw_cooling, draw_dashboard, draw_lighting,
-    draw_temperatures, keep_ime_disabled_on_wayland, prepare_wayland_text_input, theme, widgets,
-    Client, CoolingView, CoolingWorker, LightingUi, RaiseRequest, UiModel, UiWorker,
+    demo_aio_snapshot, demo_cooling_snapshot, demo_ui_state, draw_cooling, draw_dashboard,
+    draw_lianli, draw_lighting, draw_temperatures, keep_ime_disabled_on_wayland,
+    prepare_wayland_text_input, theme, widgets, Client, CoolingView, CoolingWorker, LianLiView,
+    LianLiWorker, LightingUi, RaiseRequest, UiModel, UiWorker,
 };
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ pub enum AppTab {
     Dashboard,
     Lighting,
     Cooling,
+    LianLi,
     Temperatures,
 }
 
@@ -23,6 +25,7 @@ pub enum ScreenshotView {
     Curve,
     Temperatures,
     Identify,
+    LianLi,
 }
 
 impl ScreenshotView {
@@ -35,6 +38,7 @@ impl ScreenshotView {
             "curve" => Some(Self::Curve),
             "temperatures" | "temps" => Some(Self::Temperatures),
             "identify" => Some(Self::Identify),
+            "lianli" | "lian-li" | "aio" => Some(Self::LianLi),
             _ => None,
         }
     }
@@ -46,6 +50,8 @@ pub struct MasterApp {
     cooling: CoolingWorker,
     cooling_view: CoolingView,
     lighting: LightingUi,
+    lianli: LianLiWorker,
+    lianli_view: LianLiView,
     tab: AppTab,
     screenshot_window: Option<std::path::PathBuf>,
     screenshot_menu: Option<std::path::PathBuf>,
@@ -76,10 +82,19 @@ impl MasterApp {
         }
         let mut lighting = LightingUi::default();
         let mut cooling_view = CoolingView::default();
+        let mut lianli_view = LianLiView::default();
         let mut tab = tab;
         if let Some(view) = screenshot_view {
             match view {
-                ScreenshotView::Dashboard => tab = AppTab::Dashboard,
+                ScreenshotView::Dashboard => {
+                    tab = AppTab::Dashboard;
+                    cooling_view.demo = true;
+                    cooling_view.phase = rgb_coolercontrol::SessionPhase::Ready;
+                    cooling_view.snapshot = Some(demo_cooling_snapshot());
+                    lianli_view.demo = true;
+                    lianli_view.snapshot = demo_aio_snapshot();
+                    lianli_view.synced = true;
+                }
                 ScreenshotView::Lighting => tab = AppTab::Lighting,
                 ScreenshotView::Device => {
                     tab = AppTab::Lighting;
@@ -97,6 +112,9 @@ impl MasterApp {
                     cooling_view.demo = true;
                     cooling_view.phase = rgb_coolercontrol::SessionPhase::Ready;
                     cooling_view.snapshot = Some(demo_cooling_snapshot());
+                    lianli_view.demo = true;
+                    lianli_view.snapshot = demo_aio_snapshot();
+                    lianli_view.synced = true;
                     if let Some(snapshot) = &cooling_view.snapshot {
                         for temp in &snapshot.temps {
                             cooling_view.temp_history.insert(
@@ -117,15 +135,24 @@ impl MasterApp {
                     });
                     cooling_view.identify_caution_seen = true;
                 }
+                ScreenshotView::LianLi => {
+                    tab = AppTab::LianLi;
+                    lianli_view.demo = true;
+                    lianli_view.snapshot = demo_aio_snapshot();
+                    lianli_view.synced = true;
+                    lianli_view.brightness = 46;
+                    lianli_view.media_path = "loop.mp4".into();
+                    lianli_view.media_type = "video".into();
+                }
                 ScreenshotView::Cooling | ScreenshotView::Curve => {
                     tab = AppTab::Cooling;
                     cooling_view.demo = true;
                     cooling_view.phase = rgb_coolercontrol::SessionPhase::Ready;
                     cooling_view.snapshot = Some(demo_cooling_snapshot());
                     if view == ScreenshotView::Curve {
-                        cooling_view.selected = 0;
+                        cooling_view.selected = 1;
                         cooling_view.mode = rgb_ui::ModeDraft::Curve;
-                        cooling_view.synced_selection = Some(0);
+                        cooling_view.synced_selection = Some(1);
                         cooling_view.name_draft = "CPU Fan".into();
                         cooling_view.focus_curve = true;
                         cooling_view.temp_source = Some(rgb_coolercontrol::TempSource {
@@ -137,11 +164,13 @@ impl MasterApp {
             }
         }
         Self {
-            worker: UiWorker::spawn(client),
+            worker: UiWorker::spawn(client.clone()),
             model,
             cooling: CoolingWorker::spawn(),
             cooling_view,
             lighting,
+            lianli: LianLiWorker::spawn(client),
+            lianli_view,
             tab,
             screenshot_window,
             screenshot_menu,
@@ -282,6 +311,9 @@ impl MasterApp {
                     if widgets::nav_button(ui, self.tab == AppTab::Cooling, "Fans") {
                         self.tab = AppTab::Cooling;
                     }
+                    if widgets::nav_button(ui, self.tab == AppTab::LianLi, "Lian Li") {
+                        self.tab = AppTab::LianLi;
+                    }
                     if widgets::nav_button(ui, self.tab == AppTab::Temperatures, "Temperatures") {
                         self.tab = AppTab::Temperatures;
                     }
@@ -305,7 +337,10 @@ impl MasterApp {
                         self.cooling_view.phase = latest.phase;
                         self.cooling_view.snapshot = latest.snapshot;
                     }
-                    draw_dashboard(ui, &self.model, &self.cooling_view);
+                    if !self.lianli_view.demo {
+                        self.lianli_view = self.lianli.view();
+                    }
+                    draw_dashboard(ui, &self.model, &self.cooling_view, &self.lianli_view);
                 }
                 AppTab::Lighting => {
                     draw_lighting(ui, &mut self.model, &self.worker, &mut self.lighting);
@@ -313,11 +348,17 @@ impl MasterApp {
                 AppTab::Cooling => {
                     draw_cooling(ui, &self.cooling, &mut self.cooling_view);
                 }
+                AppTab::LianLi => {
+                    draw_lianli(ui, &self.lianli, &mut self.lianli_view);
+                }
                 AppTab::Temperatures => {
                     if !self.cooling_view.demo {
                         let latest = self.cooling.view();
                         self.cooling_view.phase = latest.phase;
                         self.cooling_view.snapshot = latest.snapshot;
+                    }
+                    if !self.lianli_view.demo {
+                        self.lianli_view = self.lianli.view();
                     }
                     if let Some(snapshot) = self.cooling_view.snapshot.clone() {
                         for temp in &snapshot.temps {
@@ -329,7 +370,7 @@ impl MasterApp {
                             }
                         }
                     }
-                    draw_temperatures(ui, &self.cooling_view);
+                    draw_temperatures(ui, &self.cooling_view, &self.lianli_view);
                 }
             });
     }

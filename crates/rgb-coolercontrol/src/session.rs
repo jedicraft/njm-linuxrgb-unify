@@ -30,6 +30,9 @@ pub struct ChannelLive {
     pub owned_profile: Option<Profile>,
     #[serde(default)]
     pub pump: bool,
+    /// Firmware owns this header; leave it on Automatic (BIOS).
+    #[serde(default)]
+    pub locked_automatic: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -417,11 +420,12 @@ fn push_channel(
                 .cloned()
         })
     });
-    let friendly = config
-        .friendly_name(&device.uid, channel)
-        .map(str::to_string)
-        .or(info_label)
-        .unwrap_or_else(|| channel.to_string());
+    let friendly = config.resolved_name(
+        &device.uid,
+        &device.name,
+        channel,
+        info_label.as_deref(),
+    );
     snapshot.channels.push(ChannelLive {
         device_uid: device.uid.clone(),
         device_name: device.name.clone(),
@@ -434,7 +438,8 @@ fn push_channel(
         max_duty: speed.map(|options| options.max_duty).unwrap_or(100),
         setting,
         owned_profile,
-        pump: config.is_pump(&device.uid, channel),
+        pump: config.is_pump_on(&device.uid, &device.name, channel),
+        locked_automatic: config.locked_automatic(&device.uid, &device.name, channel),
     });
 }
 

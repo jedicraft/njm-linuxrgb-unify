@@ -1,0 +1,828 @@
+//! Galahad II AIO cooling and LCD control through lianli-daemon IPC.
+//!
+//! Writes are guarded and always a read-modify-write of the full config so
+//! unrelated fields, including a duplicate empty LCD entry, stay intact.
+
+use crate::client::LianLiClient;
+use crate::error::{LianLiError, Result};
+use crate::protocol::{DeviceInfo, DEFAULT_SYSTEM_SOCKET};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Conservative pump PWM floor when the attached PID is unknown.
+pub const CONSERVATIVE_PUMP_FLOOR: u8 = 50;
+/// Galahad II Vision (`0416:7395`) firmware floor from lian-li-linux 1.1.6.
+pub const VISION_PUMP_FLOOR: u8 = 20;
+
+const VISION_VID: u16 = 0x0416;
+const VISION_PID: u16 = 0x7395;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "mode", rename_all = "kebab-case")]
+pub enum SpeedWrite {
+    Automatic,
+    Fixed { percent: u8 },
+    Curve {
+        points: Vec<(f32, f32)>,
+        #[serde(default)]
+        temp_source: Option<Value>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AioPatch {
+    pub device_id: String,
+    #[serde(default)]
+    pub pump: Option<SpeedWrite>,
+    #[serde(default)]
+    pub fans: Option<SpeedWrite>,
+    #[serde(default)]
+    pub brightness: Option<u8>,
+    #[serde(default)]
+    pub rotation: Option<u8>,
+    #[serde(default)]
+    pub theme_index: Option<u8>,
+    #[serde(default)]
+    pub str_color: Option<[u8; 4]>,
+    #[serde(default)]
+    pub val_color: Option<[u8; 4]>,
+    #[serde(default)]
+    pub lcd_type: Option<String>,
+    #[serde(default)]
+    pub lcd_path: Option<String>,
+    #[serde(default)]
+    pub template_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelLive {
+    pub label: String,
+    pub rpm: Option<u16>,
+    pub mode: String,
+    pub percent: Option<u8>,
+    pub curve_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LcdLive {
+    pub media_type: String,
+    pub path: Option<String>,
+    pub brightness: u8,
+    pub rotation: u8,
+    pub theme_index: u8,
+    pub template_id: Option<String>,
+    pub str_color: [u8; 4],
+    pub val_color: [u8; 4],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamedItem {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SensorChoice {
+    pub label: String,
+    pub source: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AioSnapshot {
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub pump_floor: u8,
+    #[serde(default)]
+    pub pump: Option<ChannelLive>,
+    #[serde(default)]
+    pub fans: Vec<ChannelLive>,
+    #[serde(default)]
+    pub liquid_c: Option<f32>,
+    #[serde(default)]
+    pub lcd: Option<LcdLive>,
+    #[serde(default)]
+    pub templates: Vec<NamedItem>,
+    #[serde(default)]
+    pub sensors: Vec<SensorChoice>,
+    #[serde(default)]
+    pub curves: Vec<(f32, f32)>,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub media_error: Option<String>,
+}
+
+impl AioSnapshot {
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            available: false,
+            reason: Some(reason.into()),
+            device_id: String::new(),
+            name: String::new(),
+            pump_floor: CONSERVATIVE_PUMP_FLOOR,
+            pump: None,
+            fans: Vec::new(),
+            liquid_c: None,
+            lcd: None,
+            templates: Vec::new(),
+            sensors: Vec::new(),
+            curves: Vec::new(),
+            generation: 0,
+            media_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaAccess {
+    pub readable: bool,
+    pub path: String,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Prefer the configured socket, then the system path, then a user runtime socket.
+pub fn resolve_lianli_socket(configured: &Path) -> PathBuf {
+    if configured.exists() {
+        return configured.to_path_buf();
+    }
+    let system = PathBuf::from(DEFAULT_SYSTEM_SOCKET);
+    if system.exists() {
+        return system;
+    }
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let user = PathBuf::from(runtime).join("lianli-daemon.sock");
+        if user.exists() {
+            return user;
+        }
+    }
+    configured.to_path_buf()
+}
+
+pub fn pump_floor_percent(pid: u16) -> u8 {
+    match pid {
+        VISION_PID => VISION_PUMP_FLOOR,
+        0x7391 | 0x7398 => 50,
+        0x7399 | 0x739A => 1,
+        0x7371 | 0x7373 => 30,
+        _ => CONSERVATIVE_PUMP_FLOOR,
+    }
+}
+
+pub fn percent_to_duty(percent: u8) -> u8 {
+    ((u16::from(percent.min(100)) * 255 + 50) / 100) as u8
+}
+
+pub fn duty_to_percent(duty: u8) -> u8 {
+    ((u16::from(duty) * 100 + 127) / 255) as u8
+}
+
+pub fn read_aio_snapshot(socket: &Path) -> AioSnapshot {
+    let socket = resolve_lianli_socket(socket);
+    let mut client = LianLiClient::new(&socket);
+    match read_snapshot_inner(&mut client) {
+        Ok(snapshot) => snapshot,
+        Err(err) => AioSnapshot::unavailable(format!(
+            "lian-li-linux is not reachable at {}: {err}",
+            socket.display()
+        )),
+    }
+}
+
+fn read_snapshot_inner(client: &mut LianLiClient) -> Result<AioSnapshot> {
+    let info = client.daemon_info()?;
+    let devices = client.list_devices()?;
+    let device = pick_aio(&devices).ok_or_else(|| {
+        LianLiError::msg("No Lian Li AIO was reported by lianli-daemon")
+    })?;
+    let config = client.get_config()?;
+    let telemetry = client.get_telemetry().unwrap_or(Value::Null);
+    let templates = client.get_lcd_templates().unwrap_or(json!([]));
+    let sensors = client.list_sensors().unwrap_or(json!([]));
+    Ok(snapshot_from(
+        &device,
+        &config,
+        &telemetry,
+        &templates,
+        &sensors,
+        &info.config_path,
+    ))
+}
+
+fn pick_aio(devices: &[DeviceInfo]) -> Option<DeviceInfo> {
+    devices
+        .iter()
+        .find(|device| device.pid == VISION_PID || (device.vid == VISION_VID && device.has_lcd))
+        .cloned()
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|device| device.has_pump || device.has_pump_control || device.has_lcd)
+                .cloned()
+        })
+}
+
+fn snapshot_from(
+    device: &DeviceInfo,
+    config: &Value,
+    telemetry: &Value,
+    templates: &Value,
+    sensors: &Value,
+    _config_path: &str,
+) -> AioSnapshot {
+    let aio = aio_entry(config, &device.device_id);
+    let lcd = find_lcd(config, &device.device_id);
+    let rpms = telemetry
+        .get("fan_rpms")
+        .and_then(|map| map.get(&device.device_id))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let fan_count = device.fan_count.unwrap_or(1).max(1) as usize;
+    let mut fans = Vec::new();
+    for slot in 0..fan_count {
+        let speed = aio
+            .as_ref()
+            .and_then(|entry| entry.get("fan_speeds"))
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.get(slot));
+        fans.push(channel_live(
+            &format!("AIO fan {}", slot + 1),
+            rpms.get(slot).and_then(|v| v.as_u64()).map(|v| v as u16),
+            speed,
+        ));
+    }
+    let pump_speed = aio.as_ref().and_then(|entry| entry.get("pump_target_rpm"));
+    let pump_rpm = rpms
+        .get(fan_count)
+        .or_else(|| rpms.last())
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u16);
+    let liquid_c = telemetry
+        .get("coolant_temps")
+        .and_then(|map| map.get(&device.device_id))
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32);
+    let media_error = telemetry
+        .get("media_preparation")
+        .and_then(|v| v.as_object())
+        .and_then(|map| {
+            map.values().find_map(|status| {
+                let failed = status.get("state").and_then(|v| v.as_str()) == Some("failed")
+                    || status
+                        .get("runtime")
+                        .and_then(|runtime| runtime.get("stage"))
+                        .and_then(|v| v.as_str())
+                        == Some("failed");
+                failed.then(|| {
+                    status
+                        .get("error")
+                        .or_else(|| status.get("last_playback_error"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("LCD media failed")
+                        .to_string()
+                })
+            })
+        });
+    let curve_name = fans
+        .first()
+        .and_then(|fan| fan.curve_name.clone())
+        .or_else(|| {
+            pump_speed.and_then(|speed| match speed {
+                Value::String(name) if name != "off" && !name.starts_with("__mb_sync__") => {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+        });
+    let curves = curve_name
+        .as_deref()
+        .and_then(|name| find_curve(config, name))
+        .unwrap_or_else(|| vec![(30.0, 30.0), (50.0, 50.0), (70.0, 80.0), (85.0, 100.0)]);
+    AioSnapshot {
+        available: true,
+        reason: None,
+        device_id: device.device_id.clone(),
+        name: if device.name.is_empty() {
+            "Lian Li Galahad II Vision AIO".into()
+        } else {
+            device.name.clone()
+        },
+        pump_floor: pump_floor_percent(device.pid),
+        pump: Some(channel_live("AIO pump", pump_rpm, pump_speed)),
+        fans,
+        liquid_c,
+        lcd: Some(LcdLive {
+            media_type: lcd
+                .as_ref()
+                .and_then(|entry| entry.get("type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("video")
+                .to_string(),
+            path: lcd
+                .as_ref()
+                .and_then(|entry| entry.get("path"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            brightness: aio
+                .as_ref()
+                .and_then(|entry| entry.get("brightness"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(80) as u8,
+            rotation: aio
+                .as_ref()
+                .and_then(|entry| entry.get("rotation"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u8,
+            theme_index: aio
+                .as_ref()
+                .and_then(|entry| entry.get("theme_index"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u8,
+            template_id: lcd
+                .as_ref()
+                .and_then(|entry| entry.get("template_id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            str_color: rgba_field(aio.as_ref(), "str_color"),
+            val_color: rgba_field(aio.as_ref(), "val_color"),
+        }),
+        templates: named_templates(templates),
+        sensors: sensor_choices(sensors),
+        curves,
+        generation: fingerprint(aio.as_ref(), lcd.as_ref()),
+        media_error,
+    }
+}
+
+fn channel_live(label: &str, rpm: Option<u16>, speed: Option<&Value>) -> ChannelLive {
+    let (mode, percent, curve_name) = match speed {
+        Some(Value::Number(n)) => {
+            let duty = n.as_u64().unwrap_or(0) as u8;
+            ("fixed".into(), Some(duty_to_percent(duty)), None)
+        }
+        Some(Value::String(name)) if name == "off" => ("automatic".into(), None, None),
+        Some(Value::String(name)) if name.starts_with("__mb_sync__") => {
+            ("automatic".into(), None, None)
+        }
+        Some(Value::String(name)) => ("curve".into(), None, Some(name.clone())),
+        _ => ("automatic".into(), None, None),
+    };
+    ChannelLive {
+        label: label.into(),
+        rpm,
+        mode,
+        percent,
+        curve_name,
+    }
+}
+
+pub fn apply_aio_patch(socket: &Path, patch: &AioPatch) -> Result<AioSnapshot> {
+    let socket = resolve_lianli_socket(socket);
+    let mut client = LianLiClient::new(&socket);
+    let devices = client.list_devices()?;
+    let device = devices
+        .iter()
+        .find(|device| device.device_id == patch.device_id)
+        .cloned()
+        .or_else(|| pick_aio(&devices))
+        .ok_or_else(|| LianLiError::msg("No Lian Li AIO is available"))?;
+    if let Some(SpeedWrite::Fixed { percent }) = &patch.pump {
+        let floor = pump_floor_percent(device.pid);
+        if *percent < floor {
+            return Err(LianLiError::msg(format!(
+                "Pump speed cannot go below {floor}%"
+            )));
+        }
+    }
+    let mut config = client.get_config()?;
+    overlay_aio(&mut config, &device, patch)?;
+    if patch.lcd_type.is_some() || patch.lcd_path.is_some() || patch.template_id.is_some() {
+        overlay_lcd(&mut config, &device.device_id, patch)?;
+    }
+    client.set_config(config)?;
+    if let Some(brightness) = patch.brightness {
+        let _ = client.set_lcd_brightness(&device.device_id, brightness.min(100));
+    }
+    read_snapshot_inner(&mut client)
+}
+
+fn overlay_aio(config: &mut Value, device: &DeviceInfo, patch: &AioPatch) -> Result<()> {
+    if !config.is_object() {
+        return Err(LianLiError::msg("lianli config is not an object"));
+    }
+    if let Some(SpeedWrite::Curve { points, temp_source }) = &patch.pump {
+        upsert_curve(
+            config,
+            &curve_name(&device.device_id, "pump"),
+            points,
+            temp_source.clone(),
+        )?;
+    }
+    if let Some(SpeedWrite::Curve { points, temp_source }) = &patch.fans {
+        upsert_curve(
+            config,
+            &curve_name(&device.device_id, "fan"),
+            points,
+            temp_source.clone(),
+        )?;
+    }
+    let root = config
+        .as_object_mut()
+        .ok_or_else(|| LianLiError::msg("lianli config is not an object"))?;
+    let aio = root.entry("aio").or_insert_with(|| json!({}));
+    let aio = aio
+        .as_object_mut()
+        .ok_or_else(|| LianLiError::msg("lianli aio config is not an object"))?;
+    let entry = aio
+        .entry(device.device_id.clone())
+        .or_insert_with(default_aio_json);
+    let obj = entry
+        .as_object_mut()
+        .ok_or_else(|| LianLiError::msg("AIO entry is not an object"))?;
+    if let Some(pump) = &patch.pump {
+        let value = match pump {
+            SpeedWrite::Curve { .. } => json!(curve_name(&device.device_id, "pump")),
+            other => encode_speed(other, true, pump_floor_percent(device.pid))?,
+        };
+        obj.insert("pump_target_rpm".into(), value);
+    }
+    if let Some(fans) = &patch.fans {
+        let fan_count = device.fan_count.unwrap_or(1).max(1) as usize;
+        let encoded = match fans {
+            SpeedWrite::Curve { .. } => json!(curve_name(&device.device_id, "fan")),
+            other => encode_speed(other, false, 0)?,
+        };
+        let speeds = obj
+            .entry("fan_speeds")
+            .or_insert_with(|| json!(["off", "off", "off", "off"]));
+        let list = speeds
+            .as_array_mut()
+            .ok_or_else(|| LianLiError::msg("fan_speeds is not an array"))?;
+        while list.len() < 4 {
+            list.push(json!("off"));
+        }
+        for slot in list.iter_mut().take(fan_count.min(4)) {
+            *slot = encoded.clone();
+        }
+    }
+    if let Some(brightness) = patch.brightness {
+        obj.insert("brightness".into(), json!(brightness.min(100)));
+    }
+    if let Some(rotation) = patch.rotation {
+        obj.insert("rotation".into(), json!(rotation.min(3)));
+    }
+    if let Some(theme) = patch.theme_index {
+        obj.insert("theme_index".into(), json!(theme.min(12)));
+    }
+    if let Some(color) = patch.str_color {
+        obj.insert("str_color".into(), json!(color));
+    }
+    if let Some(color) = patch.val_color {
+        obj.insert("val_color".into(), json!(color));
+    }
+    Ok(())
+}
+
+fn overlay_lcd(config: &mut Value, device_id: &str, patch: &AioPatch) -> Result<()> {
+    let lcds = config
+        .as_object_mut()
+        .ok_or_else(|| LianLiError::msg("lianli config is not an object"))?
+        .entry("lcds")
+        .or_insert_with(|| json!([]));
+    let list = lcds
+        .as_array_mut()
+        .ok_or_else(|| LianLiError::msg("lcds is not an array"))?;
+    let index = find_lcd_index(list, device_id).ok_or_else(|| {
+        LianLiError::msg("No LCD entry matches this AIO; refusing to append a new one")
+    })?;
+    let entry = list[index]
+        .as_object_mut()
+        .ok_or_else(|| LianLiError::msg("LCD entry is not an object"))?;
+    if let Some(media_type) = &patch.lcd_type {
+        entry.insert("type".into(), json!(media_type.to_ascii_lowercase()));
+    }
+    if let Some(path) = &patch.lcd_path {
+        entry.insert("path".into(), json!(path));
+    }
+    if let Some(template_id) = &patch.template_id {
+        entry.insert("template_id".into(), json!(template_id));
+        if patch.lcd_type.is_none() {
+            entry.insert("type".into(), json!("custom"));
+        }
+    }
+    Ok(())
+}
+
+fn encode_speed(speed: &SpeedWrite, pump: bool, floor: u8) -> Result<Value> {
+    match speed {
+        SpeedWrite::Automatic => Ok(json!("off")),
+        SpeedWrite::Fixed { percent } => {
+            let percent = if pump { (*percent).max(floor) } else { *percent };
+            if pump && percent < floor {
+                return Err(LianLiError::msg(format!(
+                    "Pump speed cannot go below {floor}%"
+                )));
+            }
+            Ok(json!(percent_to_duty(percent.min(100))))
+        }
+        SpeedWrite::Curve { .. } => Ok(json!("off")),
+    }
+}
+
+fn upsert_curve(
+    config: &mut Value,
+    name: &str,
+    points: &[(f32, f32)],
+    temp_source: Option<Value>,
+) -> Result<()> {
+    let root = config
+        .as_object_mut()
+        .ok_or_else(|| LianLiError::msg("lianli config is not an object"))?;
+    let curves = root.entry("fan_curves").or_insert_with(|| json!([]));
+    let list = curves
+        .as_array_mut()
+        .ok_or_else(|| LianLiError::msg("fan_curves is not an array"))?;
+    let mut curve = json!({
+        "name": name,
+        "curve": points,
+    });
+    if let Some(source) = temp_source {
+        curve
+            .as_object_mut()
+            .unwrap()
+            .insert("temp_source".into(), source);
+    }
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|entry| entry.get("name").and_then(|v| v.as_str()) == Some(name))
+    {
+        *existing = curve;
+    } else {
+        list.push(curve);
+    }
+    Ok(())
+}
+
+pub fn check_lcd_media(socket: &Path, path: &str, media_type: &str) -> Result<MediaAccess> {
+    let socket = resolve_lianli_socket(socket);
+    let mut client = LianLiClient::new(&socket);
+    let devices = client.list_devices()?;
+    let device = pick_aio(&devices).ok_or_else(|| LianLiError::msg("No Lian Li AIO is available"))?;
+    let config = client.get_config()?;
+    let mut lcd = find_lcd(&config, &device.device_id).unwrap_or_else(|| {
+        json!({
+            "serial": device.device_id,
+            "type": media_type,
+            "path": path,
+        })
+    });
+    if let Some(obj) = lcd.as_object_mut() {
+        obj.insert("type".into(), json!(media_type));
+        obj.insert("path".into(), json!(path));
+    }
+    let report = client.check_media_access(vec![lcd], vec![])?;
+    let failed = report.get("failed").and_then(|v| v.as_u64()).unwrap_or(0);
+    let message = report
+        .get("issues")
+        .and_then(|v| v.as_array())
+        .and_then(|issues| issues.first())
+        .and_then(|issue| issue.get("error"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    Ok(MediaAccess {
+        readable: failed == 0,
+        path: path.to_string(),
+        message,
+    })
+}
+
+pub fn import_lcd_media(socket: &Path, source: &Path) -> Result<PathBuf> {
+    let socket = resolve_lianli_socket(socket);
+    let mut client = LianLiClient::new(&socket);
+    let info = client.daemon_info()?;
+    let imports = PathBuf::from(&info.config_path)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("media")
+        .join("imports");
+    fs::create_dir_all(&imports).map_err(|err| {
+        LianLiError::msg(format!(
+            "Could not write lian-li-linux imports at {}: {err}",
+            imports.display()
+        ))
+    })?;
+    let name = source
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "media.bin".into());
+    let safe: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut dest = imports.join(&safe);
+    let mut n = 1;
+    while dest.exists() {
+        dest = imports.join(format!("{n}-{safe}"));
+        n += 1;
+    }
+    fs::copy(source, &dest).map_err(|err| {
+        LianLiError::msg(format!(
+            "Could not copy media into {}: {err}",
+            dest.display()
+        ))
+    })?;
+    Ok(dest)
+}
+
+pub fn preview_lcd_template(socket: &Path, template_id: &str) -> Result<String> {
+    let socket = resolve_lianli_socket(socket);
+    let mut client = LianLiClient::new(&socket);
+    let templates = client.get_lcd_templates()?;
+    let template = templates
+        .as_array()
+        .and_then(|list| {
+            list.iter()
+                .find(|entry| entry.get("id").and_then(|v| v.as_str()) == Some(template_id))
+        })
+        .cloned()
+        .ok_or_else(|| LianLiError::msg("Template was not found"))?;
+    let preview = client.render_template_preview(template, 480, 480)?;
+    preview
+        .get("jpeg_base64")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| LianLiError::msg("Preview did not return a JPEG"))
+}
+
+pub fn retry_lcd_media(socket: &Path) -> Result<()> {
+    let socket = resolve_lianli_socket(socket);
+    let mut client = LianLiClient::new(&socket);
+    client.retry_media()
+}
+
+fn aio_entry(config: &Value, device_id: &str) -> Option<Value> {
+    config.get("aio")?.get(device_id).cloned()
+}
+
+fn find_lcd(config: &Value, device_id: &str) -> Option<Value> {
+    let list = config.get("lcds")?.as_array()?;
+    find_lcd_index(list, device_id).map(|index| list[index].clone())
+}
+
+fn find_lcd_index(list: &[Value], device_id: &str) -> Option<usize> {
+    let wanted = strip_hid(device_id);
+    let matches = |entry: &Value| {
+        let serial = entry.get("serial").and_then(|v| v.as_str()).unwrap_or("");
+        serial == device_id || strip_hid(serial) == wanted
+    };
+    list.iter()
+        .position(|entry| {
+            matches(entry)
+                && entry
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|path| !path.is_empty())
+        })
+        .or_else(|| list.iter().position(matches))
+}
+
+fn strip_hid(value: &str) -> &str {
+    value.strip_prefix("hid:").unwrap_or(value)
+}
+
+fn rgba_field(entry: Option<&Value>, key: &str) -> [u8; 4] {
+    entry
+        .and_then(|entry| entry.get(key))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            [
+                arr.first().and_then(|v| v.as_u64()).unwrap_or(255) as u8,
+                arr.get(1).and_then(|v| v.as_u64()).unwrap_or(255) as u8,
+                arr.get(2).and_then(|v| v.as_u64()).unwrap_or(255) as u8,
+                arr.get(3).and_then(|v| v.as_u64()).unwrap_or(255) as u8,
+            ]
+        })
+        .unwrap_or([255, 255, 255, 255])
+}
+
+fn named_templates(value: &Value) -> Vec<NamedItem> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            Some(NamedItem {
+                id: entry.get("id")?.as_str()?.to_string(),
+                name: entry
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Template")
+                    .to_string(),
+            })
+        })
+        .collect()
+}
+
+fn sensor_choices(value: &Value) -> Vec<SensorChoice> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .get("unit")
+                .and_then(|v| v.as_str())
+                .map(|unit| unit == "C" || unit == "°C")
+                .unwrap_or(true)
+        })
+        .filter_map(|entry| {
+            Some(SensorChoice {
+                label: entry
+                    .get("display_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Sensor")
+                    .to_string(),
+                source: entry.get("source")?.clone(),
+            })
+        })
+        .take(24)
+        .collect()
+}
+
+fn find_curve(config: &Value, name: &str) -> Option<Vec<(f32, f32)>> {
+    config
+        .get("fan_curves")?
+        .as_array()?
+        .iter()
+        .find(|entry| entry.get("name").and_then(|v| v.as_str()) == Some(name))?
+        .get("curve")?
+        .as_array()
+        .map(|points| {
+            points
+                .iter()
+                .filter_map(|point| {
+                    let pair = point.as_array()?;
+                    Some((pair.first()?.as_f64()? as f32, pair.get(1)?.as_f64()? as f32))
+                })
+                .collect()
+        })
+}
+
+fn fingerprint(aio: Option<&Value>, lcd: Option<&Value>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    aio.map(|v| v.to_string()).hash(&mut hasher);
+    lcd.map(|v| v.to_string()).hash(&mut hasher);
+    hasher.finish()
+}
+
+fn curve_name(device_id: &str, kind: &str) -> String {
+    format!("rgb-master:{device_id}:{kind}")
+}
+
+fn default_aio_json() -> Value {
+    json!({
+        "pump_target_rpm": "off",
+        "fan_speeds": ["off", "off", "off", "off"],
+        "theme_index": 0,
+        "brightness": 80,
+        "rotation": 0,
+        "loop_interval": 3,
+        "str_color": [255, 255, 255, 255],
+        "val_color": [255, 255, 255, 255],
+        "unit_color": [255, 255, 255, 255]
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vision_pump_floor_is_twenty_percent() {
+        assert_eq!(pump_floor_percent(0x7395), 20);
+        assert_eq!(duty_to_percent(percent_to_duty(20)), 20);
+        assert!(percent_to_duty(20) >= 51);
+    }
+
+    #[test]
+    fn unknown_pid_uses_conservative_floor() {
+        assert_eq!(pump_floor_percent(0x0001), CONSERVATIVE_PUMP_FLOOR);
+    }
+}

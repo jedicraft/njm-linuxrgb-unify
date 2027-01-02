@@ -3,6 +3,7 @@
 //! rgb-master never writes hwmon PWM or lian-li-linux fan/pump fields. CoolerControl
 //! remains the only process that drives fan hardware.
 
+pub mod board;
 pub mod client;
 pub mod config;
 pub mod error;
@@ -12,6 +13,7 @@ pub mod protocol;
 pub mod session;
 pub mod token_store;
 
+pub use board::{header_default, header_default_for, read_board_identity, HeaderDefault};
 pub use client::CoolerControlClient;
 pub use config::{config_dir, CoolingConfig};
 pub use error::{CoolerControlError, Result};

@@ -24,8 +24,8 @@ Principles:
 - One owner per device. The G512 is owned by `rgb-g512`; OpenRGB skips it. The Galahad II stays owned by `lianli-daemon-system.service`.
 - One write path: `Engine::apply_profile`, used by boot, resume, USB hotplug, CLI, and the GUI.
 - The UI talks only to `rgb-masterd`. It never opens HID, I2C, or the Lian Li socket.
-- `lianli-daemon` remains the hardware keeper for LCD playback. LCD media and brightness stay unchanged unless a profile sets those fields. Fan and pump settings are never written.
-- CoolerControl (`coolercontrold`) remains the only process that drives fan and pump hardware. rgb-master talks to its loopback REST API and never writes hwmon PWM.
+- `lianli-daemon` remains the only writer to the Galahad II. The Lian Li tab asks `rgb-masterd` to read and write AIO fan, pump, and LCD settings through that daemon. The UI never opens the Lian Li socket.
+- CoolerControl (`coolercontrold`) remains the only process that drives motherboard fan headers. rgb-master talks to its loopback REST API and never writes hwmon PWM. The Galahad radiator fans and pump are wired to the AIO, so they are controlled on the Lian Li tab.
 
 ## Hardware map
 
@@ -35,7 +35,7 @@ Principles:
 | 4x ENE DRAM (I2C addresses `0x70`–`0x73`) | OpenRGB | 8 LEDs each; matched by address, not bus number |
 | Razer Goliathus Extended Chroma | OpenRGB | 1 strip zone |
 | Logitech G512 (`046d:c33c`, USB string G513) | rgb-g512 | per-key + logo + indicators + media |
-| Lian Li Galahad II LCD (`0416:7395`) | lianli-daemon | pump + 24 fan LEDs, LCD brightness/media |
+| Lian Li Galahad II LCD (`0416:7395`) | lianli-daemon | pump, radiator fans, 24 fan LEDs, LCD brightness/media |
 
 ## Build
 
@@ -68,7 +68,7 @@ CLI commands: `status`, `devices`, `apply <profile>`, `set-color <device> <#RRGG
 
 The UI polls `state` on the control socket. Live color and mode changes apply immediately and, after a short settle, persist to the active profile. **Save profile** writes a new named TOML under the daemon profile directory.
 
-The control window opens on a **Dashboard** with lighting, fan RPM, key temperatures, and backend health. **Lighting** shows device cards; click a card for modes, color, and collapsible zone or per-key settings. Presets for sync color, brightness, profiles, and All off/on stay at the top. **Fans** lists every CoolerControl fan and pump as a selectable card, including 0 RPM and automatic headers. **Temperatures** is monitoring only. A channel marked **This is the pump** warns before a speed below 60% or Follow temperature.
+The control window opens on a **Dashboard** with lighting, fan RPM, key temperatures, and backend health. **Lighting** shows device cards; click a card for modes, color, and collapsible zone or per-key settings. Presets for sync color, brightness, profiles, and All off/on stay at the top. **Fans** lists every CoolerControl fan and pump as a selectable card, including 0 RPM and automatic headers. On a known board, default header names come from DMI `board_vendor` and `board_name`; names and pump flags saved in `cooling.toml` override those defaults. **Lian Li** controls the Galahad II Vision radiator fans, pump, and LCD through `lianli-daemon`. **Temperatures** is monitoring only, including AIO liquid temperature when the daemon reports it. A channel marked **This is the pump** warns before a speed below 60% or Follow temperature. The AIO pump cannot be stopped; Vision firmware keeps a 20% floor, and lowering the pump asks for confirmation.
 
 The UI talks to CoolerControl on `127.0.0.1:11987` (host and port overridable in `$XDG_CONFIG_HOME/rgb-master/cooling.toml`). First-run setup asks once for the CoolerControl password used in the CoolerControl web UI, mints a write-capable access token labelled `rgb-master`, and stores that token in the Secret Service keyring when `secret-tool` is available. The fallback is `$XDG_CONFIG_HOME/rgb-master/coolercontrol.token` with mode `0600`. `RGB_MASTER_COOLERCONTROL_TOKEN` overrides both. The password is never stored. If CoolerControl is missing or stopped, Cooling shows a non-fatal message and lighting keeps working. Channel friendly names are stored in `cooling.toml`, keyed by CoolerControl device UID and channel.
 
