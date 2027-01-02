@@ -5,7 +5,7 @@ use rgb_core::ipc::{resolve_socket_path, DaemonRequest, DaemonResponse};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 /// Kills a smoke-spawned daemon and removes its socket on every exit path.
@@ -471,10 +471,14 @@ async fn send(socket: &PathBuf, request: &DaemonRequest) -> anyhow::Result<Daemo
     let mut encoded = serde_json::to_string(request)?;
     encoded.push('\n');
     writer.write_all(encoded.as_bytes()).await?;
-    let mut lines = BufReader::new(reader).lines();
-    let line = lines
-        .next_line()
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("daemon closed the connection"))?;
-    Ok(serde_json::from_str(&line)?)
+    let mut reader = BufReader::new(reader).take(rgb_core::MAX_IPC_LINE_BYTES as u64 + 1);
+    let mut line = String::new();
+    reader.read_line(&mut line).await?;
+    if line.is_empty() {
+        anyhow::bail!("daemon closed the connection");
+    }
+    if line.len() > rgb_core::MAX_IPC_LINE_BYTES {
+        anyhow::bail!("daemon IPC response exceeds size limit");
+    }
+    Ok(serde_json::from_str(line.trim())?)
 }

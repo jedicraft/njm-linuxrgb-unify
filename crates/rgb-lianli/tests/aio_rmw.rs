@@ -359,7 +359,7 @@ fn media_change_uses_set_lcd_media_and_identical_retry_is_skipped() {
     let patch = AioPatch {
         device_id: "hid:0416:7395:1-10.1".into(),
         lcd_type: Some("video".into()),
-        lcd_path: Some("/ntfs/multimediaFiles/videos/Milky Way - 10339.mp4".into()),
+        lcd_path: Some("/tmp/media/Milky Way - 10339.mp4".into()),
         ..AioPatch::default()
     };
     apply_aio_patch(&socket, &patch).unwrap();
@@ -374,7 +374,7 @@ fn media_change_uses_set_lcd_media_and_identical_retry_is_skipped() {
     assert!(!fake.methods.iter().any(|method| method == "SetConfig"));
     assert_eq!(
         fake.config["lcds"][0]["path"],
-        "/ntfs/multimediaFiles/videos/Milky Way - 10339.mp4"
+        "/tmp/media/Milky Way - 10339.mp4"
     );
     assert_eq!(fake.config["lcds"].as_array().unwrap().len(), 2);
 }

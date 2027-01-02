@@ -678,3 +678,34 @@ fn token_file_fallback_uses_mode_0600() {
         assert_eq!(loaded.0, "cc_file-token");
     });
 }
+
+#[test]
+fn world_readable_token_file_is_rejected() {
+    with_isolated_config(|| {
+        rgb_coolercontrol::store_token("cc_file-token").unwrap();
+        let path = rgb_coolercontrol::token_file_path();
+        std::fs::set_permissions(
+            &path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o644),
+        )
+        .unwrap();
+        let err = rgb_coolercontrol::load_token().unwrap_err();
+        assert!(err.to_string().contains("readable by group or others"));
+    });
+}
+
+#[test]
+fn coolercontrol_rejects_non_loopback_hosts() {
+    let err = rgb_coolercontrol::http::request(
+        "example.com",
+        80,
+        "GET",
+        "/",
+        &[],
+        None,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("loopback"));
+    assert!(!rgb_coolercontrol::is_loopback_host("8.8.8.8"));
+    assert!(rgb_coolercontrol::is_loopback_host("127.0.0.1"));
+}

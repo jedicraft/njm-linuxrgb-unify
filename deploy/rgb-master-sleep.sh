@@ -10,6 +10,9 @@ case "$1" in
       case "$runtime_dir" in
         /run/user/*)
           uid="${runtime_dir#/run/user/}"
+          case "$uid" in
+            *[!0-9]*|"") continue ;;
+          esac
           user="$(getent passwd "$uid" | cut -d: -f1 || true)"
           [ -n "$user" ] || continue
           home="$(getent passwd "$uid" | cut -d: -f6 || true)"

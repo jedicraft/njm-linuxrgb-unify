@@ -1,8 +1,11 @@
 use rgb_daemon::openrgb_launch::{
     cmdline_is_openrgb_runtime, cmdline_is_openrgb_server, cmdline_looks_like_openrgb,
-    launch_openrgb, openrgb_listening, openrgb_port_bindable, prepare_managed_openrgb_config_in,
-    should_restart_managed_launch, stop_managed_openrgb, wait_for_openrgb_launch_slot,
-    G512_OPENRGB_DETECTORS, OPENRGB_READY_GRACE, OPENRGB_STOP_GRACE,
+    launch_openrgb, log_belongs_to_launch, openrgb_listening, openrgb_port_bindable,
+    prepare_managed_openrgb_config_in, should_restart_managed_launch, stop_managed_openrgb,
+    wait_for_openrgb_launch_slot,
+    OpenRgbCrashLoop, G512_OPENRGB_DETECTORS, OPENRGB_BACKOFF_CAP, OPENRGB_BACKOFF_START,
+    OPENRGB_MAX_QUICK_FAILURES, OPENRGB_QUICK_FAILURE_WINDOW, OPENRGB_READY_GRACE,
+    OPENRGB_STOP_GRACE,
 };
 use std::fs;
 use std::net::TcpListener;
@@ -45,6 +48,142 @@ fn appimage_runtime_is_not_counted_as_a_second_server() {
     assert!(!cmdline_is_openrgb_server(runtime));
     assert!(cmdline_is_openrgb_server(server));
     assert!(!cmdline_is_openrgb_runtime(server));
+}
+
+#[test]
+fn shipped_user_unit_does_not_set_no_new_privileges() {
+    // Type-2 OpenRGB AppImages mount through setuid fusermount/fusermount3.
+    // NoNewPrivileges=yes blocks that helper, so the child exits immediately
+    // and the desktop reports "Cannot mount AppImage, please check your FUSE setup".
+    let unit = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/rgb-master.user.service"
+    ))
+    .expect("shipped user unit");
+    let sets_nnp = unit.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("NoNewPrivileges") && !trimmed.starts_with('#')
+    });
+    assert!(
+        !sets_nnp,
+        "deploy/rgb-master.user.service must not set NoNewPrivileges; AppImage FUSE mounts need fusermount"
+    );
+}
+
+#[test]
+fn crash_loop_backs_off_and_stops_after_quick_failures() {
+    let mut crash = OpenRgbCrashLoop::new();
+    let mut previous = Duration::ZERO;
+    for failure in 1..OPENRGB_MAX_QUICK_FAILURES {
+        let decision = crash.note_failure(
+            Duration::from_millis(200),
+            "AppImage: Cannot mount AppImage, please check your FUSE setup.",
+        );
+        assert!(!decision.give_up, "failure {failure} should still retry");
+        assert!(
+            decision.delay >= previous,
+            "backoff must not shrink: {:?} then {:?}",
+            previous,
+            decision.delay
+        );
+        assert!(decision.delay <= OPENRGB_BACKOFF_CAP);
+        previous = decision.delay;
+    }
+    assert!(previous >= OPENRGB_BACKOFF_START);
+    let last = crash.note_failure(
+        Duration::from_millis(200),
+        "AppImage: Cannot mount AppImage, please check your FUSE setup.",
+    );
+    assert!(last.give_up);
+    assert_eq!(last.quick_failures, OPENRGB_MAX_QUICK_FAILURES);
+    assert!(crash.gave_up());
+    let reason = crash.reason().expect("surfaced reason");
+    assert!(reason.contains("FUSE"), "{reason}");
+    assert!(reason.contains("Stopped relaunching"), "{reason}");
+
+    crash.note_healthy();
+    assert!(!crash.gave_up());
+    let slow = crash.note_failure(
+        OPENRGB_QUICK_FAILURE_WINDOW + Duration::from_secs(1),
+        "exited",
+    );
+    assert!(!slow.give_up);
+    assert_eq!(slow.quick_failures, 0);
+
+    for _ in 0..OPENRGB_MAX_QUICK_FAILURES + 2 {
+        let delay = crash.note_transient("OpenRGB executable not found");
+        assert!(delay <= OPENRGB_BACKOFF_CAP);
+        assert!(!crash.gave_up());
+    }
+    crash.note_launch_started();
+    assert!(crash.reason().is_none());
+}
+
+#[test]
+fn fuse_mount_exit_is_a_quick_failure_and_stops_the_relaunch_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let appimage = dir.path().join("OpenRGB_fuse.AppImage");
+    fs::write(
+        &appimage,
+        r#"#!/bin/sh
+echo "AppImage: Cannot mount AppImage, please check your FUSE setup." >&2
+exit 1
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&appimage).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&appimage, perms).unwrap();
+
+    let mut crash = OpenRgbCrashLoop::new();
+    let mut launches = 0;
+    for _ in 0..OPENRGB_MAX_QUICK_FAILURES {
+        let mut managed = launch_openrgb(&appimage, port).expect("launch crashing AppImage");
+        launches += 1;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while managed.launch_set_alive() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !managed.launch_set_alive(),
+            "FUSE failure must exit instead of staying mounted"
+        );
+        // stderr is copied on a helper thread; give the FUSE line a moment to land.
+        let stderr_deadline = Instant::now() + Duration::from_secs(1);
+        while managed.stderr_text().is_empty() && Instant::now() < stderr_deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let lived = managed.launched_for();
+        let stderr = managed.stderr_text();
+        stop_managed_openrgb(&mut managed);
+        assert!(
+            lived < OPENRGB_QUICK_FAILURE_WINDOW,
+            "FUSE mount failure exited after {lived:?}"
+        );
+        let decision = crash.note_failure(lived, &stderr);
+        if launches < OPENRGB_MAX_QUICK_FAILURES {
+            assert!(!decision.give_up);
+        } else {
+            assert!(decision.give_up);
+        }
+    }
+    assert_eq!(launches, OPENRGB_MAX_QUICK_FAILURES);
+    assert!(crash.gave_up());
+    let reason = crash.reason().unwrap_or_default();
+    assert!(reason.contains("FUSE"), "{reason}");
+}
+
+#[test]
+fn bind_error_log_from_a_previous_launch_is_ignored() {
+    let launched = std::time::SystemTime::now();
+    let stale = launched - Duration::from_secs(1);
+    let current = launched + Duration::from_millis(10);
+    assert!(!log_belongs_to_launch(stale, launched));
+    assert!(log_belongs_to_launch(current, launched));
 }
 
 #[test]

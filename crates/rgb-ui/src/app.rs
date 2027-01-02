@@ -62,6 +62,7 @@ pub struct MasterApp {
     demo_lighting: bool,
     last_frame: Instant,
     last_size: Option<egui::Vec2>,
+    smoke_frames: Option<u32>,
 }
 
 impl MasterApp {
@@ -72,6 +73,7 @@ impl MasterApp {
         tab: AppTab,
         raise: RaiseRequest,
         screenshot_view: Option<ScreenshotView>,
+        smoke_frames: Option<u32>,
     ) -> Self {
         let mut model = UiModel::default();
         model.refresh(&client);
@@ -181,6 +183,7 @@ impl MasterApp {
             demo_lighting,
             last_frame: Instant::now(),
             last_size: None,
+            smoke_frames,
         }
     }
 
@@ -258,8 +261,15 @@ impl eframe::App for MasterApp {
                 }
             }
         }
+        if self
+            .smoke_frames
+            .is_some_and(|limit| self.frames >= limit.max(1))
+        {
+            tracing::info!(frames = self.frames, "smoke frames rendered; closing");
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         keep_ime_disabled_on_wayland(ctx);
-        let size = ctx.screen_rect().size();
+        let size = ctx.content_rect().size();
         let resized = self
             .last_size
             .map(|prev| (prev - size).length() > 0.5)
@@ -276,7 +286,7 @@ impl eframe::App for MasterApp {
         );
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {}
+    fn on_exit(&mut self) {}
 }
 
 impl MasterApp {

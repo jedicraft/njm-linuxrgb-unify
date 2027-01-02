@@ -1,5 +1,5 @@
 use crate::icon::argb_icon;
-use ksni::menu::{MenuItem, StandardItem, SubMenu};
+use ksni::menu::{MenuItem, StandardItem, Submenu};
 use ksni::TrayMethods;
 use rgb_ui::Client;
 use std::process::Command;
@@ -21,14 +21,6 @@ impl TrayFlags {
         })
     }
 
-    pub fn request_open(&self) {
-        self.request_open_with_token(tray_activation_token(), false);
-    }
-
-    pub fn request_open_cooling(&self) {
-        self.request_open_with_token(tray_activation_token(), true);
-    }
-
     pub fn request_open_with_token(&self, token: Option<String>, cooling: bool) {
         *self.activation_token.lock().unwrap() = token;
         self.open_cooling.store(cooling, Ordering::SeqCst);
@@ -38,13 +30,6 @@ impl TrayFlags {
     pub fn take_token(&self) -> Option<String> {
         self.activation_token.lock().unwrap().take()
     }
-}
-
-fn tray_activation_token() -> Option<String> {
-    ksni::current_xdg_activation_token().or_else(|| {
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        ksni::current_xdg_activation_token()
-    })
 }
 
 pub struct MasterTray {
@@ -57,7 +42,7 @@ pub struct MasterTray {
 }
 
 pub fn stop_lighting_service() {
-    let _ = Command::new("systemctl")
+    let _ = Command::new("/usr/bin/systemctl")
         .args(["--user", "stop", "rgb-master.service"])
         .status();
 }
@@ -79,8 +64,8 @@ impl ksni::Tray for MasterTray {
         vec![argb_icon()]
     }
 
-    fn activate(&mut self, _x: i32, _y: i32) {
-        self.flags.request_open();
+    fn activate(&mut self, _x: i32, _y: i32, token: Option<String>) {
+        self.flags.request_open_with_token(token, false);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -110,7 +95,7 @@ impl ksni::Tray for MasterTray {
                     let profile = name.clone();
                     StandardItem {
                         label: name.clone(),
-                        activate: Box::new(move |this: &mut Self| {
+                        activate: Box::new(move |this: &mut Self, _token| {
                             let _ = this.client.apply(&profile);
                         }),
                         enabled: self.daemon_up,
@@ -121,7 +106,7 @@ impl ksni::Tray for MasterTray {
                 .collect()
         };
         items.push(
-            SubMenu {
+            Submenu {
                 label: "Profiles".into(),
                 submenu: profile_items,
                 enabled: self.daemon_up,
@@ -137,7 +122,7 @@ impl ksni::Tray for MasterTray {
                     "All on".into()
                 },
                 enabled: self.daemon_up,
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _token| {
                     if this.lighting_on {
                         let _ = this.client.all_off();
                         this.lighting_on = false;
@@ -151,7 +136,7 @@ impl ksni::Tray for MasterTray {
             .into(),
         );
         items.push(
-            SubMenu {
+            Submenu {
                 label: format!("Brightness ({}%)", self.brightness),
                 enabled: self.daemon_up,
                 submenu: [25u8, 50, 75, 100]
@@ -159,7 +144,7 @@ impl ksni::Tray for MasterTray {
                     .map(|percent| {
                         StandardItem {
                             label: format!("{percent}%"),
-                            activate: Box::new(move |this: &mut Self| {
+                            activate: Box::new(move |this: &mut Self, _token| {
                                 let _ = this.client.brightness(percent);
                                 this.brightness = percent;
                             }),
@@ -176,8 +161,8 @@ impl ksni::Tray for MasterTray {
         items.push(
             StandardItem {
                 label: "Open window".into(),
-                activate: Box::new(|this: &mut Self| {
-                    this.flags.request_open();
+                activate: Box::new(|this: &mut Self, token| {
+                    this.flags.request_open_with_token(token, false);
                 }),
                 ..Default::default()
             }
@@ -186,8 +171,8 @@ impl ksni::Tray for MasterTray {
         items.push(
             StandardItem {
                 label: "Open Fans".into(),
-                activate: Box::new(|this: &mut Self| {
-                    this.flags.request_open_cooling();
+                activate: Box::new(|this: &mut Self, token| {
+                    this.flags.request_open_with_token(token, true);
                 }),
                 ..Default::default()
             }
@@ -196,7 +181,7 @@ impl ksni::Tray for MasterTray {
         items.push(
             StandardItem {
                 label: "Stop lighting service".into(),
-                activate: Box::new(|_this: &mut Self| {
+                activate: Box::new(|_this: &mut Self, _token| {
                     stop_lighting_service();
                 }),
                 ..Default::default()

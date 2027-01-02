@@ -2,7 +2,7 @@ use crate::error::{LianLiError, Result};
 use crate::protocol::{
     DaemonInfo, IpcRequest, IpcResponse, RgbEffect, WriteGuard, DEFAULT_SYSTEM_SOCKET,
 };
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -201,9 +201,12 @@ impl LianLiClient {
         line.push('\n');
         stream.write_all(line.as_bytes())?;
         stream.flush()?;
-        let mut reader = BufReader::new(stream);
+        let mut reader = BufReader::new(stream).take(rgb_core::MAX_IPC_LINE_BYTES as u64 + 1);
         let mut response = String::new();
         reader.read_line(&mut response)?;
+        if response.len() > rgb_core::MAX_IPC_LINE_BYTES {
+            return Err(LianLiError::msg("lianli-daemon IPC response exceeds size limit"));
+        }
         if response.trim().is_empty() {
             return Err(LianLiError::msg("empty IPC response"));
         }

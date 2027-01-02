@@ -15,6 +15,7 @@ pub mod token_store;
 
 pub use board::{header_default, header_default_for, read_board_identity, HeaderDefault};
 pub use client::CoolerControlClient;
+pub use http::is_loopback_host;
 pub use config::{config_dir, CoolingConfig};
 pub use error::{CoolerControlError, Result};
 pub use protocol::{

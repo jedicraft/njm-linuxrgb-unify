@@ -12,7 +12,7 @@ rgb-openrgb = { workspace = true }
 rgb-lianli = { workspace = true }
 rgb-g512 = { workspace = true }
 rgb-coolercontrol = { workspace = true }
-rgb-ui = { path = "../rgb-ui" }
+rgb-ui = { path = "../rgb-ui", version = "0.1.0" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

@@ -34,6 +34,15 @@ pub fn draw_dashboard(
                         matches!(cooling.phase, SessionPhase::Ready),
                     );
                 });
+                if let Some(reason) = model.backends.iter().find_map(|backend| {
+                    if backend.name.eq_ignore_ascii_case("openrgb") && !backend.available {
+                        backend.reason.as_deref()
+                    } else {
+                        None
+                    }
+                }) {
+                    ui.label(RichText::new(reason).color(MUTED));
+                }
                 if let Some(profile) = &model.active_profile {
                     ui.label(format!("Active profile: {profile}"));
                 }

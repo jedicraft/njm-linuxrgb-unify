@@ -8,8 +8,12 @@ use crate::error::{LianLiError, Result};
 use crate::protocol::{DeviceInfo, DEFAULT_SYSTEM_SOCKET};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+const MAX_LCD_MEDIA_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Conservative pump PWM floor when the attached PID is unknown.
 pub const CONSERVATIVE_PUMP_FLOOR: u8 = 50;
@@ -857,7 +861,8 @@ fn safe_media_name(source: &Path) -> String {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "media.bin".into());
-    name.chars()
+    let cleaned: String = name
+        .chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
                 ch
@@ -865,32 +870,67 @@ fn safe_media_name(source: &Path) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "media.bin".into()
+    } else {
+        cleaned
+    }
 }
 
 fn copy_media_file(source: &Path, staging: &Path) -> Result<PathBuf> {
-    let safe = safe_media_name(source);
-    let dest = staging.join(&safe);
-    if dest.exists() && files_equal(source, &dest) {
-        return Ok(dest);
-    }
-    let mut dest = dest;
-    let mut n = 1;
-    while dest.exists() {
-        dest = staging.join(format!("{n}-{safe}"));
-        n += 1;
-    }
-    fs::copy(source, &dest).map_err(|err| {
+    let source_meta = fs::metadata(source).map_err(|err| {
         LianLiError::msg(format!(
-            "Could not copy media to {}: {err}",
+            "Media file is not readable: {} ({err})",
+            source.display()
+        ))
+    })?;
+    if !source_meta.is_file() {
+        return Err(LianLiError::msg(format!(
+            "Media file is not readable: {}",
+            source.display()
+        )));
+    }
+    if source_meta.len() > MAX_LCD_MEDIA_BYTES {
+        return Err(LianLiError::msg(format!(
+            "Media file {} is larger than {} bytes",
+            source.display(),
+            MAX_LCD_MEDIA_BYTES
+        )));
+    }
+    let safe = safe_media_name(source);
+    let mut dest = staging.join(&safe);
+    let mut n = 1;
+    loop {
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                dest = staging.join(format!("{n}-{safe}"));
+                n += 1;
+            }
+            Ok(meta) if meta.is_file() && files_equal(source, &dest) => return Ok(dest),
+            Ok(_) => {
+                dest = staging.join(format!("{n}-{safe}"));
+                n += 1;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(LianLiError::msg(format!(
+                    "Could not inspect {}: {err}",
+                    dest.display()
+                )));
+            }
+        }
+        if n > 10_000 {
+            return Err(LianLiError::msg("too many LCD media name collisions"));
+        }
+    }
+    copy_regular_file(source, &dest)?;
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o640)).map_err(|err| {
+        LianLiError::msg(format!(
+            "Could not set media permissions on {}: {err}",
             dest.display()
         ))
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o644));
-    }
     tracing::info!(
         source = %source.display(),
         dest = %dest.display(),
@@ -899,9 +939,52 @@ fn copy_media_file(source: &Path, staging: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
-fn files_equal(left: &Path, right: &Path) -> bool {
-    match (fs::metadata(left), fs::metadata(right)) {
-        (Ok(a), Ok(b)) => a.len() == b.len(),
+fn copy_regular_file(source: &Path, dest: &Path) -> Result<()> {
+    let mut input = fs::File::open(source).map_err(|err| {
+        LianLiError::msg(format!(
+            "Could not read media {}: {err}",
+            source.display()
+        ))
+    })?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o640)
+        .custom_flags(libc_o_nofollow())
+        .open(dest)
+        .map_err(|err| {
+            LianLiError::msg(format!(
+                "Could not copy media to {}: {err}",
+                dest.display()
+            ))
+        })?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut copied = 0u64;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        copied += n as u64;
+        if copied > MAX_LCD_MEDIA_BYTES {
+            let _ = fs::remove_file(dest);
+            return Err(LianLiError::msg("media copy exceeded size limit"));
+        }
+        output.write_all(&buf[..n])?;
+    }
+    output.sync_all()?;
+    Ok(())
+}
+
+fn libc_o_nofollow() -> i32 {
+    libc::O_NOFOLLOW
+}
+
+fn files_equal(source: &Path, dest: &Path) -> bool {
+    // Follow a source symlink so a repeated import of the same media reuses
+    // the staged copy. Never follow a destination symlink.
+    match (fs::metadata(source), fs::symlink_metadata(dest)) {
+        (Ok(a), Ok(b)) if a.is_file() && b.is_file() => a.len() == b.len(),
         _ => false,
     }
 }

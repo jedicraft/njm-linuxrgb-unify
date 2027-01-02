@@ -57,6 +57,13 @@ fn load_from_file() -> Result<Option<String>> {
     if !path.exists() {
         return Ok(None);
     }
+    let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&path)?.permissions());
+    if mode & 0o077 != 0 {
+        return Err(CoolerControlError::msg(format!(
+            "CoolerControl token file {} is readable by group or others",
+            path.display()
+        )));
+    }
     let raw = fs::read_to_string(path)?;
     let token = raw.trim().to_string();
     if token.is_empty() {
@@ -70,15 +77,20 @@ fn store_in_file(token: &str) -> Result<()> {
     let path = token_file_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        fs::set_permissions(parent, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     }
+    let tmp = path.with_extension("token.tmp");
     let mut file = fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .mode(0o600)
-        .open(&path)?;
+        .open(&tmp)?;
     file.write_all(token.as_bytes())?;
     file.write_all(b"\n")?;
+    file.sync_all()?;
+    fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    fs::rename(&tmp, &path)?;
     fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     Ok(())
 }
@@ -95,13 +107,12 @@ fn secret_tool() -> Option<PathBuf> {
     if std::env::var_os("RGB_MASTER_DISABLE_KEYRING").is_some() {
         return None;
     }
-    which("secret-tool")
+    system_bin("secret-tool")
 }
 
-fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(name);
+fn system_bin(name: &str) -> Option<PathBuf> {
+    for dir in ["/usr/bin", "/bin"] {
+        let candidate = PathBuf::from(dir).join(name);
         if candidate.is_file() {
             return Some(candidate);
         }

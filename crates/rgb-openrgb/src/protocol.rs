@@ -6,6 +6,9 @@ use rgb_core::color::Rgb;
 pub const MAGIC: &[u8; 4] = b"ORGB";
 pub const HEADER_LEN: usize = 16;
 pub const CLIENT_PROTOCOL: u32 = 5;
+/// Upper bound for a single SDK payload. Device descriptions are far smaller.
+pub const MAX_PACKET_BYTES: u32 = 8 * 1024 * 1024;
+pub const MAX_CONTROLLERS: u32 = 256;
 
 pub const PKT_REQUEST_CONTROLLER_COUNT: u32 = 0;
 pub const PKT_REQUEST_CONTROLLER_DATA: u32 = 1;

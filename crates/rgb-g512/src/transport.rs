@@ -74,6 +74,7 @@ impl HidrawTransport {
 
 impl HidTransport for HidrawTransport {
     fn write_report(&mut self, report: &[u8]) -> Result<()> {
+        check_report_len(report)?;
         self.file.write_all(report)?;
         self.file.flush()?;
         self.drain_reply();
@@ -82,6 +83,7 @@ impl HidTransport for HidrawTransport {
 
     fn write_reports_fast(&mut self, reports: &[Vec<u8>]) -> Result<()> {
         for report in reports {
+            check_report_len(report)?;
             self.file.write_all(report)?;
         }
         self.file.flush()?;
@@ -100,6 +102,17 @@ impl HidrawTransport {
             }
         }
     }
+}
+
+fn check_report_len(report: &[u8]) -> Result<()> {
+    if report.is_empty() || report.len() > crate::protocol::LONG_REPORT {
+        return Err(G512Error::msg(format!(
+            "HID report length {} is outside 1..={}",
+            report.len(),
+            crate::protocol::LONG_REPORT
+        )));
+    }
+    Ok(())
 }
 
 fn set_nonblocking(file: &File) -> Result<()> {

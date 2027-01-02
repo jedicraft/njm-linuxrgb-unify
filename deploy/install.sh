@@ -25,6 +25,10 @@ for arg in "$@"; do
   esac
 done
 
+escape_sed() {
+  printf '%s' "$1" | sed 's/[\\|&]/\\&/g'
+}
+
 need_home() {
   if [ -z "${HOME:-}" ]; then
     echo "HOME is not set" >&2
@@ -224,6 +228,12 @@ install_lcd_media_dir() {
     echo "Skipping LCD media directory: run --hooks with sudo from the desktop user." >&2
     return 0
   fi
+  case "$desktop_user" in
+    *[!A-Za-z0-9._-]*)
+      echo "Skipping LCD media directory: SUDO_USER is not a simple account name." >&2
+      return 0
+      ;;
+  esac
   desktop_group="$(id -gn "$desktop_user")"
   install -d -m 0755 /var/lib/rgb-master
   install -d -m 2750 /var/lib/rgb-master/lcd-media
@@ -233,8 +243,8 @@ install_lcd_media_dir() {
     echo "Created /var/lib/rgb-master/lcd-media owned by $desktop_user, readable by group lianli."
   else
     chown "$desktop_user:$desktop_group" /var/lib/rgb-master/lcd-media
-    chmod 0755 /var/lib/rgb-master/lcd-media
-    echo "Created /var/lib/rgb-master/lcd-media. Group lianli was not found, so the directory is world-readable."
+    chmod 2750 /var/lib/rgb-master/lcd-media
+    echo "Created /var/lib/rgb-master/lcd-media owned by $desktop_user. Group lianli was not found, so only that user and group can read it."
   fi
 }
 
@@ -345,15 +355,15 @@ install_user() {
     echo "Keeping existing default.toml"
   fi
 
-  sed -e "s|@BINDIR@|$BINDIR|g" \
-      -e "s|@CONFIG@|$CONFIG_DIR/config.toml|g" \
-      -e "s|@PROFILE_DIR@|$PROFILE_DIR|g" \
-      -e "s|@SOCKET@|$SOCKET|g" \
+  sed -e "s|@BINDIR@|$(escape_sed "$BINDIR")|g" \
+      -e "s|@CONFIG@|$(escape_sed "$CONFIG_DIR/config.toml")|g" \
+      -e "s|@PROFILE_DIR@|$(escape_sed "$PROFILE_DIR")|g" \
+      -e "s|@SOCKET@|$(escape_sed "$SOCKET")|g" \
       "$ROOT/deploy/rgb-master.user.service" > "$USER_UNIT_DIR/rgb-master.service"
-  sed -e "s|@BINDIR@|$BINDIR|g" \
+  sed -e "s|@BINDIR@|$(escape_sed "$BINDIR")|g" \
       "$ROOT/deploy/rgb-master-tray.user.service" > "$USER_UNIT_DIR/rgb-master-tray.service"
 
-  sed -e "s|@BINDIR@|$BINDIR|g" \
+  sed -e "s|@BINDIR@|$(escape_sed "$BINDIR")|g" \
       "$ROOT/deploy/rgb-master-ui.desktop" > "$DATA_HOME/applications/rgb-master.desktop"
   # Migrate away from XDG autostart. The tray now follows the lighting service.
   rm -f "$CONFIG_HOME/autostart/rgb-master-ui.desktop"

@@ -57,7 +57,14 @@ impl CoolingConfig {
             return Ok(Self::default());
         }
         let raw = fs::read_to_string(path)?;
-        Ok(toml::from_str(&raw)?)
+        let config: Self = toml::from_str(&raw)?;
+        if !crate::http::is_loopback_host(&config.host) {
+            return Err(crate::error::CoolerControlError::msg(format!(
+                "CoolerControl host must be loopback, got {}",
+                config.host
+            )));
+        }
+        Ok(config)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -77,6 +84,7 @@ impl CoolingConfig {
             .mode(0o600)
             .open(path)?;
         file.write_all(encoded.as_bytes())?;
+        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         Ok(())
     }
 

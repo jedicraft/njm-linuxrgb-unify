@@ -1,7 +1,36 @@
 use crate::error::{CoreError, Result};
 use crate::profile::Profile;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+/// Profile names are file stems under the profile directory. Reject anything
+/// that could escape that directory or name a hidden/relative path.
+pub fn sanitize_profile_name(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(CoreError::InvalidProfile(
+            "profile name must be a simple file stem".into(),
+        ));
+    }
+    if trimmed.contains('\0')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Err(CoreError::InvalidProfile(
+            "profile name must be a simple file stem".into(),
+        ));
+    }
+    let path = Path::new(trimmed);
+    if path.components().count() != 1
+        || !matches!(path.components().next(), Some(Component::Normal(_)))
+    {
+        return Err(CoreError::InvalidProfile(
+            "profile name must be a simple file stem".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
 
 /// Loads and saves unified profiles as TOML or JSON.
 #[derive(Debug, Clone)]
@@ -23,20 +52,21 @@ impl ProfileStore {
         Ok(())
     }
 
-    pub fn path_for(&self, name: &str) -> PathBuf {
+    pub fn path_for(&self, name: &str) -> Result<PathBuf> {
+        let name = sanitize_profile_name(name)?;
         let toml = self.root.join(format!("{name}.toml"));
         if toml.exists() {
-            return toml;
+            return Ok(toml);
         }
         let json = self.root.join(format!("{name}.json"));
         if json.exists() {
-            return json;
+            return Ok(json);
         }
-        toml
+        Ok(toml)
     }
 
     pub fn load(&self, name: &str) -> Result<Profile> {
-        let path = self.path_for(name);
+        let path = self.path_for(name)?;
         if !path.exists() {
             return Err(CoreError::ProfileNotFound(name.to_string()));
         }
@@ -46,7 +76,8 @@ impl ProfileStore {
     pub fn save(&self, profile: &Profile) -> Result<PathBuf> {
         self.ensure_dir()?;
         profile.validate()?;
-        let path = self.root.join(format!("{}.toml", profile.name));
+        let name = sanitize_profile_name(&profile.name)?;
+        let path = self.root.join(format!("{name}.toml"));
         save_profile_file(&path, profile)?;
         Ok(path)
     }
