@@ -222,20 +222,25 @@ pub fn spawn_tray(client: Client, flags: Arc<TrayFlags>, snapshot: Arc<Mutex<Tra
             }
         };
         runtime.block_on(async move {
-            let (profiles, brightness, lighting_on, daemon_up) = snapshot.lock().unwrap().clone();
-            let tray = MasterTray {
-                client: client.clone(),
-                flags: flags.clone(),
-                profiles,
-                brightness,
-                lighting_on,
-                daemon_up,
-            };
-            let handle = match tray.spawn().await {
-                Ok(handle) => handle,
-                Err(err) => {
-                    eprintln!("tray unavailable: {err}");
-                    return;
+            let mut delay = std::time::Duration::from_millis(500);
+            let handle = loop {
+                let (profiles, brightness, lighting_on, daemon_up) =
+                    snapshot.lock().unwrap().clone();
+                let tray = MasterTray {
+                    client: client.clone(),
+                    flags: flags.clone(),
+                    profiles,
+                    brightness,
+                    lighting_on,
+                    daemon_up,
+                };
+                match tray.spawn().await {
+                    Ok(handle) => break handle,
+                    Err(err) => {
+                        eprintln!("tray unavailable: {err}; retrying");
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(std::time::Duration::from_secs(15));
+                    }
                 }
             };
             loop {

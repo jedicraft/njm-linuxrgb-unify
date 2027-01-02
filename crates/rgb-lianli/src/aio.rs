@@ -403,11 +403,27 @@ pub fn apply_aio_patch(socket: &Path, patch: &AioPatch) -> Result<AioSnapshot> {
             )));
         }
     }
-    let mut config = client.get_config()?;
+    if patch.lcd_path.as_deref().is_some_and(|path| path.trim().is_empty()) {
+        return Err(LianLiError::msg("LCD media path is empty"));
+    }
+    let info = client.daemon_info()?;
+    let mut config = load_config_for_write(&mut client, &info.config_path)?;
     overlay_aio(&mut config, &device, patch)?;
     if patch.lcd_type.is_some() || patch.lcd_path.is_some() || patch.template_id.is_some() {
         overlay_lcd(&mut config, &device.device_id, patch)?;
     }
+    tracing::info!(
+        device = %device.device_id,
+        pump = ?patch.pump,
+        fans = ?patch.fans,
+        brightness = ?patch.brightness,
+        rotation = ?patch.rotation,
+        theme_index = ?patch.theme_index,
+        lcd_type = ?patch.lcd_type,
+        lcd_path = ?patch.lcd_path,
+        lcds = config.get("lcds").and_then(|v| v.as_array()).map(|v| v.len()).unwrap_or(0),
+        "lianli AIO/LCD write"
+    );
     client.set_config(config)?;
     if let Some(brightness) = patch.brightness {
         let _ = client.set_lcd_brightness(&device.device_id, brightness.min(100));
@@ -490,6 +506,36 @@ fn overlay_aio(config: &mut Value, device: &DeviceInfo, patch: &AioPatch) -> Res
         obj.insert("val_color".into(), json!(color));
     }
     Ok(())
+}
+
+/// Prefer the on-disk config when it is readable so extra LCD entries that
+/// GetConfig collapsed in memory are written back unchanged.
+fn load_config_for_write(client: &mut LianLiClient, config_path: &str) -> Result<Value> {
+    let live = client.get_config()?;
+    let Ok(raw) = fs::read_to_string(config_path) else {
+        return Ok(live);
+    };
+    let Ok(file) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(live);
+    };
+    Ok(preserve_disk_lcds(live, &file))
+}
+
+fn preserve_disk_lcds(mut live: Value, file: &Value) -> Value {
+    let Some(file_lcds) = file.get("lcds").and_then(|v| v.as_array()) else {
+        return live;
+    };
+    let live_len = live
+        .get("lcds")
+        .and_then(|v| v.as_array())
+        .map(|v| v.len())
+        .unwrap_or(0);
+    if file_lcds.len() > live_len {
+        if let Some(obj) = live.as_object_mut() {
+            obj.insert("lcds".into(), Value::Array(file_lcds.clone()));
+        }
+    }
+    live
 }
 
 fn overlay_lcd(config: &mut Value, device_id: &str, patch: &AioPatch) -> Result<()> {
@@ -605,22 +651,29 @@ pub fn check_lcd_media(socket: &Path, path: &str, media_type: &str) -> Result<Me
     })
 }
 
+/// Stage a copy the lianli user can read. Never writes the locked
+/// `/var/lib/lianli/media/imports` store; upstream import is a privileged
+/// lianli-control helper, not a daemon IPC method.
 pub fn import_lcd_media(socket: &Path, source: &Path) -> Result<PathBuf> {
-    let socket = resolve_lianli_socket(socket);
-    let mut client = LianLiClient::new(&socket);
-    let info = client.daemon_info()?;
-    let imports = PathBuf::from(&info.config_path)
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("media")
-        .join("imports");
-    fs::create_dir_all(&imports).map_err(|err| {
+    let _ = socket;
+    if !source.is_file() {
+        return Err(LianLiError::msg(format!(
+            "Media file is not readable: {}",
+            source.display()
+        )));
+    }
+    let staging = media_staging_dir();
+    fs::create_dir_all(&staging).map_err(|err| {
         LianLiError::msg(format!(
-            "Could not write lian-li-linux imports at {}: {err}",
-            imports.display()
+            "Could not create media staging directory {}: {err}",
+            staging.display()
         ))
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o755));
+    }
     let name = source
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -635,19 +688,36 @@ pub fn import_lcd_media(socket: &Path, source: &Path) -> Result<PathBuf> {
             }
         })
         .collect();
-    let mut dest = imports.join(&safe);
+    let mut dest = staging.join(&safe);
     let mut n = 1;
     while dest.exists() {
-        dest = imports.join(format!("{n}-{safe}"));
+        dest = staging.join(format!("{n}-{safe}"));
         n += 1;
     }
     fs::copy(source, &dest).map_err(|err| {
         LianLiError::msg(format!(
-            "Could not copy media into {}: {err}",
+            "Could not stage media at {}: {err}",
             dest.display()
         ))
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o644));
+    }
+    tracing::info!(
+        source = %source.display(),
+        dest = %dest.display(),
+        "staged LCD media for lianli-daemon"
+    );
     Ok(dest)
+}
+
+fn media_staging_dir() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("RGB_MASTER_LIANLI_MEDIA_DIR") {
+        return PathBuf::from(explicit);
+    }
+    PathBuf::from("/var/tmp/rgb-master-lianli-media")
 }
 
 pub fn preview_lcd_template(socket: &Path, template_id: &str) -> Result<String> {

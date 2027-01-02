@@ -1,7 +1,10 @@
 [Unit]
 Description=rgb-master tray icon
 PartOf=graphical-session.target
-After=graphical-session.target rgb-master.service
+# graphical-session.target is the portable barrier. plasma-workspace.target is
+# ordered when Plasma provides it; systemd ignores a missing unit name here only
+# if it is not required. Use After= so other desktops still start the tray.
+After=graphical-session.target plasma-workspace.target rgb-master.service
 BindsTo=rgb-master.service
 Requires=rgb-master.service
 

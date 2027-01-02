@@ -531,10 +531,26 @@ impl DaemonRuntime {
             DaemonRequest::LianliAioWrite { patch } => {
                 match serde_json::from_value::<rgb_lianli::AioPatch>(patch) {
                     Ok(patch) => {
+                        info!(
+                            device = %patch.device_id,
+                            lcd_path = ?patch.lcd_path,
+                            lcd_type = ?patch.lcd_type,
+                            brightness = ?patch.brightness,
+                            "lianli-aio-write"
+                        );
                         let socket = rgb_lianli::resolve_lianli_socket(&self.config.lianli_socket);
                         match rgb_lianli::apply_aio_patch(&socket, &patch) {
-                            Ok(snapshot) => DaemonResponse::ok(snapshot),
-                            Err(err) => DaemonResponse::error(err.to_string()),
+                            Ok(snapshot) => {
+                                info!(
+                                    path = snapshot.lcd.as_ref().and_then(|lcd| lcd.path.clone()),
+                                    "lianli-aio-write applied"
+                                );
+                                DaemonResponse::ok(snapshot)
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "lianli-aio-write failed");
+                                DaemonResponse::error(err.to_string())
+                            }
                         }
                     }
                     Err(err) => DaemonResponse::error(format!("invalid AIO patch: {err}")),
@@ -543,17 +559,35 @@ impl DaemonRuntime {
             DaemonRequest::LianliCheckMedia { path, media_type } => {
                 let socket = rgb_lianli::resolve_lianli_socket(&self.config.lianli_socket);
                 match rgb_lianli::check_lcd_media(&socket, &path, &media_type) {
-                    Ok(access) => DaemonResponse::ok(access),
-                    Err(err) => DaemonResponse::error(err.to_string()),
+                    Ok(access) => {
+                        info!(
+                            path = %path,
+                            media_type = %media_type,
+                            readable = access.readable,
+                            message = ?access.message,
+                            "lianli CheckMediaAccess"
+                        );
+                        DaemonResponse::ok(access)
+                    }
+                    Err(err) => {
+                        warn!(path = %path, error = %err, "lianli CheckMediaAccess failed");
+                        DaemonResponse::error(err.to_string())
+                    }
                 }
             }
             DaemonRequest::LianliImportMedia { path } => {
                 let socket = rgb_lianli::resolve_lianli_socket(&self.config.lianli_socket);
                 match rgb_lianli::import_lcd_media(&socket, std::path::Path::new(&path)) {
-                    Ok(dest) => DaemonResponse::ok(serde_json::json!({
-                        "path": dest.display().to_string()
-                    })),
-                    Err(err) => DaemonResponse::error(err.to_string()),
+                    Ok(dest) => {
+                        info!(source = %path, dest = %dest.display(), "lianli media staged");
+                        DaemonResponse::ok(serde_json::json!({
+                            "path": dest.display().to_string()
+                        }))
+                    }
+                    Err(err) => {
+                        warn!(path = %path, error = %err, "lianli media stage failed");
+                        DaemonResponse::error(err.to_string())
+                    }
                 }
             }
             DaemonRequest::LianliPreview { template_id } => {

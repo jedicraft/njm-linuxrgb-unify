@@ -224,10 +224,14 @@ impl LianLiWorker {
                             patch: serde_json::to_value(&patch).unwrap_or(json!({})),
                         }) {
                             Ok(data) => apply_snapshot(&worker_snapshot, data),
-                            Err(err) => worker_snapshot.lock().unwrap().error = Some(err.to_string()),
+                            Err(err) => {
+                                tracing::warn!(error = %err, "lianli-aio-write failed");
+                                worker_snapshot.lock().unwrap().error = Some(err.to_string());
+                            }
                         }
                     }
                     Ok(Command::CheckMedia { path, media_type }) => {
+                        tracing::info!(path = %path, media_type = %media_type, "checking LCD media access");
                         match client.request(&DaemonRequest::LianliCheckMedia {
                             path: path.clone(),
                             media_type: media_type.clone(),
@@ -237,18 +241,25 @@ impl LianLiWorker {
                                     .get("readable")
                                     .and_then(|v| v.as_bool())
                                     .unwrap_or(false);
+                                tracing::info!(path = %path, readable, "CheckMediaAccess result");
                                 let mut view = worker_snapshot.lock().unwrap();
                                 if readable {
+                                    let device_id = view.snapshot.device_id.clone();
                                     drop(view);
-                                    let _ = client.request(&DaemonRequest::LianliAioWrite {
+                                    tracing::info!(path = %path, media_type = %media_type, "applying LCD media");
+                                    match client.request(&DaemonRequest::LianliAioWrite {
                                         patch: json!({
-                                            "device_id": "",
+                                            "device_id": device_id,
                                             "lcd_type": media_type,
                                             "lcd_path": path
                                         }),
-                                    });
-                                    if let Ok(fresh) = client.request(&DaemonRequest::LianliAio) {
-                                        apply_snapshot(&worker_snapshot, fresh);
+                                    }) {
+                                        Ok(written) => apply_snapshot(&worker_snapshot, written),
+                                        Err(err) => {
+                                            tracing::warn!(error = %err, "LCD media write failed");
+                                            worker_snapshot.lock().unwrap().error =
+                                                Some(err.to_string());
+                                        }
                                     }
                                 } else {
                                     view.media_offer_copy = true;
@@ -357,9 +368,6 @@ fn apply_snapshot(slot: &Arc<Mutex<LianLiView>>, data: Value) {
             view.synced = true;
         }
         view.snapshot = snapshot;
-        if view.snapshot.available {
-            view.error = None;
-        }
     }
 }
 
@@ -452,8 +460,13 @@ pub fn draw_lianli(ui: &mut egui::Ui, worker: &LianLiWorker, view: &mut LianLiVi
             sync_drafts(view, &view.snapshot.clone());
             view.synced = true;
         }
-        if latest.media_path != view.media_path && view.snapshot.available {
+        if !latest.media_path.is_empty() && latest.media_path != view.media_path {
             view.media_path = latest.media_path;
+        }
+        if view.media_path.is_empty() {
+            if let Some(path) = view.snapshot.lcd.as_ref().and_then(|lcd| lcd.path.clone()) {
+                view.media_path = path;
+            }
         }
     }
 
@@ -717,7 +730,11 @@ fn draw_lcd(ui: &mut egui::Ui, worker: &LianLiWorker, view: &mut LianLiView) {
                 }
             }
             if ui.button("Apply media").clicked() && !view.demo {
-                worker.check_media(view.media_path.clone(), view.media_type.clone());
+                if view.media_path.trim().is_empty() {
+                    view.error = Some("Choose a media file before applying.".into());
+                } else {
+                    worker.check_media(view.media_path.clone(), view.media_type.clone());
+                }
             }
         });
         if view.media_offer_copy {

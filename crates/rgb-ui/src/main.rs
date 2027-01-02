@@ -293,6 +293,8 @@ fn spawn_window_child(
     token: Option<String>,
     cooling: bool,
 ) -> std::io::Result<Child> {
+    import_session_display_env();
+    wait_for_display_env();
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
     command.arg("--window").arg("--from-tray");
@@ -310,7 +312,52 @@ fn spawn_window_child(
     if let Some(token) = token {
         command.env("XDG_ACTIVATION_TOKEN", token);
     }
+    if let Ok(wayland) = std::env::var("WAYLAND_DISPLAY") {
+        command.env("WAYLAND_DISPLAY", wayland);
+    }
+    if let Ok(display) = std::env::var("DISPLAY") {
+        command.env("DISPLAY", display);
+    }
     command.spawn()
+}
+
+fn import_session_display_env() {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some() {
+        return;
+    }
+    let output = Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .output();
+    let Ok(output) = output else {
+        return;
+    };
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            if matches!(key, "WAYLAND_DISPLAY" | "DISPLAY" | "XDG_RUNTIME_DIR")
+                && std::env::var_os(key).is_none()
+            {
+                std::env::set_var(key, value);
+            }
+        }
+    }
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let socket = PathBuf::from(runtime).join("wayland-0");
+            if socket.exists() {
+                std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+            }
+        }
+    }
+}
+
+fn wait_for_display_env() {
+    for _ in 0..40 {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some() {
+            return;
+        }
+        import_session_display_env();
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 fn window_child_running(child: &Option<Child>) -> bool {

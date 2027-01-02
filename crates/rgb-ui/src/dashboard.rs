@@ -129,6 +129,7 @@ fn draw_cooling_summary(
                     if snapshot.channels.is_empty() {
                         widgets::muted(ui, "No fan channels reported.");
                     }
+                    draw_aio_compare(ui, snapshot, lianli);
                     for channel in &snapshot.channels {
                         ui.horizontal(|ui| {
                             widgets::nowrap_label(
@@ -163,7 +164,9 @@ fn draw_cooling_summary(
                             {
                                 widgets::nowrap_label(
                                     ui,
-                                    RichText::new(format!("AIO {aio_rpm} RPM")).color(MUTED),
+                                    RichText::new(format!("AIO telemetry {aio_rpm} RPM"))
+                                        .color(theme::ACCENT_SELECT)
+                                        .strong(),
                                 );
                             }
                         });
@@ -180,6 +183,45 @@ fn draw_cooling_summary(
             }
         }
     });
+}
+
+fn draw_aio_compare(
+    ui: &mut egui::Ui,
+    snapshot: &rgb_coolercontrol::CoolingSnapshot,
+    lianli: &crate::lianli::LianLiView,
+) {
+    if !lianli.snapshot.available {
+        return;
+    }
+    let pump = lianli.snapshot.pump.as_ref().and_then(|pump| pump.rpm);
+    let fan = lianli.snapshot.fans.first().and_then(|fan| fan.rpm);
+    if pump.is_none() && fan.is_none() {
+        return;
+    }
+    ui.add_space(theme::SPACE_SM);
+    widgets::section_title(ui, "Header vs AIO tach");
+    widgets::muted(
+        ui,
+        "Compare the motherboard header RPM with the Galahad telemetry. The names stay as they are until that comparison is confirmed.",
+    );
+    for channel in &snapshot.channels {
+        let Some(aio_rpm) = crate::lianli::compare_rpm(channel, &lianli.snapshot) else {
+            continue;
+        };
+        ui.label(format!(
+            "{} ({}): header {} RPM · AIO {} RPM",
+            channel.label,
+            channel.channel,
+            channel
+                .rpm
+                .map(|rpm| rpm.to_string())
+                .unwrap_or_else(|| "—".into()),
+            aio_rpm
+        ));
+    }
+    if let (Some(pump), Some(fan)) = (pump, fan) {
+        ui.label(format!("AIO reports pump {pump} RPM and fan {fan} RPM."));
+    }
 }
 
 fn draw_aio_summary(ui: &mut egui::Ui, lianli: &crate::lianli::LianLiView) {

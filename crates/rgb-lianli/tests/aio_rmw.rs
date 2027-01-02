@@ -50,11 +50,20 @@ fn nick_config() -> Value {
 }
 
 fn spawn_fake(socket: PathBuf) -> Arc<Mutex<Fake>> {
+    spawn_fake_with_disk(socket, None)
+}
+
+fn spawn_fake_with_disk(socket: PathBuf, disk: Option<PathBuf>) -> Arc<Mutex<Fake>> {
     let state = Arc::new(Mutex::new(Fake {
         config: nick_config(),
         last_set: None,
     }));
+    let config_path = disk
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "/var/lib/lianli/config.json".into());
     let thread_state = state.clone();
+    let thread_config_path = config_path.clone();
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).unwrap();
     thread::spawn(move || {
@@ -77,7 +86,12 @@ fn spawn_fake(socket: PathBuf) -> Arc<Mutex<Fake>> {
                 value.clone()
             };
             let inner_method = inner.get("method").and_then(|v| v.as_str()).unwrap_or("");
-            let response = handle(inner_method, inner.get("params"), &thread_state);
+            let response = handle(
+                inner_method,
+                inner.get("params"),
+                &thread_state,
+                &thread_config_path,
+            );
             let mut encoded = serde_json::to_string(&response).unwrap();
             encoded.push('\n');
             let _ = stream.write_all(encoded.as_bytes());
@@ -87,7 +101,12 @@ fn spawn_fake(socket: PathBuf) -> Arc<Mutex<Fake>> {
     state
 }
 
-fn handle(method: &str, params: Option<&Value>, state: &Arc<Mutex<Fake>>) -> IpcResponse {
+fn handle(
+    method: &str,
+    params: Option<&Value>,
+    state: &Arc<Mutex<Fake>>,
+    config_path: &str,
+) -> IpcResponse {
     match method {
         "GetDaemonInfo" => IpcResponse::Ok {
             data: json!({
@@ -96,7 +115,7 @@ fn handle(method: &str, params: Option<&Value>, state: &Arc<Mutex<Fake>>) -> Ipc
                 "instance_id": "test-instance",
                 "pid": 42,
                 "mode": "system",
-                "config_path": "/var/lib/lianli/config.json",
+                "config_path": config_path,
                 "capabilities": ["guarded_writes"]
             }),
         },
@@ -229,6 +248,42 @@ fn pump_floor_rejects_speeds_below_vision_limit() {
         written["aio"]["hid:0416:7395:1-10.1"]["pump_target_rpm"],
         "off"
     );
+}
+
+#[test]
+fn media_path_change_lands_and_keeps_extra_lcd_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lianli.sock");
+    let disk = dir.path().join("config.json");
+    let mut on_disk = nick_config();
+    // Daemon GetConfig returns the collapsed in-memory view; the file still
+    // has the duplicate empty entry Nick asked to leave alone.
+    std::fs::write(&disk, serde_json::to_vec_pretty(&on_disk).unwrap()).unwrap();
+    let fake = spawn_fake_with_disk(socket.clone(), Some(disk));
+    {
+        let mut state = fake.lock().unwrap();
+        state.config["lcds"] = json!([on_disk["lcds"][0].clone()]);
+    }
+    let new_path = "/var/tmp/rgb-master-lianli-media/next.mp4";
+    apply_aio_patch(
+        &socket,
+        &AioPatch {
+            device_id: "hid:0416:7395:1-10.1".into(),
+            lcd_type: Some("video".into()),
+            lcd_path: Some(new_path.into()),
+            ..AioPatch::default()
+        },
+    )
+    .unwrap();
+    let written = fake.lock().unwrap().last_set.clone().unwrap();
+    assert_eq!(written["lcds"][0]["path"], new_path);
+    assert_eq!(written["lcds"].as_array().unwrap().len(), 2);
+    assert_eq!(written["lcds"][1]["type"], "color");
+    assert_eq!(
+        written["aio"]["hid:0416:7395:1-10.1"]["pump_target_rpm"],
+        "off"
+    );
+    on_disk["lcds"][0]["path"] = json!(new_path);
 }
 
 #[test]
