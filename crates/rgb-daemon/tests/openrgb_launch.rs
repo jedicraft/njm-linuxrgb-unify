@@ -1,7 +1,8 @@
 use rgb_daemon::openrgb_launch::{
     cmdline_is_openrgb_runtime, cmdline_is_openrgb_server, cmdline_looks_like_openrgb,
-    launch_openrgb, openrgb_listening, openrgb_port_bindable, should_restart_managed_launch,
-    stop_managed_openrgb, wait_for_openrgb_launch_slot, OPENRGB_READY_GRACE, OPENRGB_STOP_GRACE,
+    launch_openrgb, openrgb_listening, openrgb_port_bindable, prepare_managed_openrgb_config_in,
+    should_restart_managed_launch, stop_managed_openrgb, wait_for_openrgb_launch_slot,
+    G512_OPENRGB_DETECTORS, OPENRGB_READY_GRACE, OPENRGB_STOP_GRACE,
 };
 use std::fs;
 use std::net::TcpListener;
@@ -349,4 +350,41 @@ PY
         "OpenRGB stand-in should bind after the port is free"
     );
     assert_eq!(launch_count, 1, "held port must produce exactly one launch");
+}
+
+#[test]
+fn managed_openrgb_config_disables_g512_without_writing_user_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let user = root.path().join("OpenRGB");
+    let managed = root.path().join("rgb-master/openrgb");
+    fs::create_dir_all(&user).unwrap();
+    fs::write(user.join("sizes.ors"), b"zone-sizes").unwrap();
+    fs::write(
+        user.join("OpenRGB.json"),
+        r#"{
+            "Detectors": {
+                "detectors": {
+                    "Logitech G512 RGB": true,
+                    "ENE SMBus DRAM": true
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let before = fs::read_to_string(user.join("OpenRGB.json")).unwrap();
+
+    prepare_managed_openrgb_config_in(Some(&user), &managed).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(user.join("OpenRGB.json")).unwrap(),
+        before,
+        "user OpenRGB.json must stay unchanged"
+    );
+    assert_eq!(fs::read(managed.join("sizes.ors")).unwrap(), b"zone-sizes");
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(managed.join("OpenRGB.json")).unwrap()).unwrap();
+    for name in G512_OPENRGB_DETECTORS {
+        assert_eq!(written["Detectors"]["detectors"][name], false);
+    }
+    assert_eq!(written["Detectors"]["detectors"]["ENE SMBus DRAM"], true);
 }

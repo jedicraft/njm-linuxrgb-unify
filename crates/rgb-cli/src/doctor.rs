@@ -25,6 +25,7 @@ struct Finding {
     check: String,
     detail: String,
     fix: Option<String>,
+    notes: Vec<String>,
 }
 
 pub fn run(socket: Option<PathBuf>, since: Option<String>, verbose: bool) -> i32 {
@@ -44,6 +45,11 @@ pub fn run(socket: Option<PathBuf>, since: Option<String>, verbose: bool) -> i32
             }
         };
         println!("{tag}  {}: {}", finding.check, finding.detail);
+        if verbose {
+            for note in &finding.notes {
+                println!("      {note}");
+            }
+        }
         if let Some(fix) = &finding.fix {
             println!("      fix: {fix}");
         }
@@ -68,8 +74,9 @@ fn collect(socket: Option<PathBuf>, since: Option<String>, verbose: bool) -> Vec
     findings.push(check_system_service("lianli-daemon-system.service"));
     findings.push(check_lianli_socket());
     findings.extend(check_coolercontrol());
-    findings.push(check_openrgb());
-    findings.extend(check_devices(&socket));
+    let (openrgb, openrgb_starting) = check_openrgb();
+    findings.push(openrgb);
+    findings.extend(check_devices(&socket, openrgb_starting));
     findings.extend(check_g512_holders(&socket));
     findings.extend(check_hwmon());
     findings.extend(check_journals(since, verbose));
@@ -196,19 +203,154 @@ fn check_coolercontrol() -> Vec<Finding> {
     findings
 }
 
-fn check_openrgb() -> Finding {
+fn check_openrgb() -> (Finding, bool) {
     let (host, port) = openrgb_endpoint();
     match OpenRgbClient::connect(format!("{host}:{port}")) {
-        Ok(_) => pass("OpenRGB SDK", format!("listening on {host}:{port}")),
-        Err(err) => fail(
-            "OpenRGB SDK",
-            format!("{host}:{port}: {err}"),
-            "start OpenRGB with --server, or start rgb-master.service so it can launch OpenRGB",
+        Ok(_) => (
+            pass("OpenRGB SDK", format!("listening on {host}:{port}")),
+            false,
         ),
+        Err(err) => {
+            if openrgb_starting() {
+                let deadline = std::time::Instant::now() + Duration::from_secs(8);
+                while std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(500));
+                    if OpenRgbClient::connect(format!("{host}:{port}")).is_ok() {
+                        return (
+                            pass("OpenRGB SDK", format!("listening on {host}:{port}")),
+                            false,
+                        );
+                    }
+                    if !openrgb_starting() {
+                        break;
+                    }
+                }
+                if openrgb_starting() {
+                    return (
+                        warn(
+                            "OpenRGB SDK",
+                            format!("OpenRGB starting ({host}:{port}: {err})"),
+                            "wait for rgb-masterd to finish launching OpenRGB, then re-run doctor",
+                        ),
+                        true,
+                    );
+                }
+            }
+            (
+                fail(
+                    "OpenRGB SDK",
+                    format!("{host}:{port}: {err}"),
+                    "start OpenRGB with --server, or start rgb-master.service so it can launch OpenRGB",
+                ),
+                false,
+            )
+        }
     }
 }
 
-fn check_devices(socket: &Path) -> Vec<Finding> {
+fn openrgb_starting() -> bool {
+    openrgb_startup_in_progress(
+        manage_openrgb_enabled(),
+        user_service_active("rgb-master.service"),
+        rgb_master_service_age(),
+        openrgb_process_alive(),
+    )
+}
+
+fn openrgb_startup_in_progress(
+    manage_openrgb: bool,
+    service_active: bool,
+    service_age: Option<Duration>,
+    openrgb_alive: bool,
+) -> bool {
+    if openrgb_alive {
+        return true;
+    }
+    manage_openrgb
+        && service_active
+        && service_age.is_some_and(|age| age <= Duration::from_secs(90))
+}
+
+fn manage_openrgb_enabled() -> bool {
+    let path = user_config_path();
+    let Ok(raw) = fs::read_to_string(path) else {
+        return true;
+    };
+    raw.lines()
+        .find_map(|line| {
+            let line = line.trim();
+            line.strip_prefix("manage_openrgb")
+                .and_then(|rest| rest.split('=').nth(1))
+                .map(|value| value.trim() != "false")
+        })
+        .unwrap_or(true)
+}
+
+fn user_service_active(unit: &str) -> bool {
+    systemctl(&["--user", "is-active", unit]).as_deref() == Some("active")
+}
+
+fn rgb_master_service_age() -> Option<Duration> {
+    let raw = systemctl(&[
+        "--user",
+        "show",
+        "rgb-master.service",
+        "-p",
+        "ActiveEnterTimestampUSec",
+        "--value",
+    ])?;
+    let started_usec: u64 = raw.parse().ok()?;
+    if started_usec == 0 {
+        return None;
+    }
+    let now_usec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_micros() as u64;
+    now_usec
+        .checked_sub(started_usec)
+        .map(Duration::from_micros)
+}
+
+fn openrgb_process_alive() -> bool {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let cmdline = raw
+            .split(|b| *b == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cmdline_is_openrgb_process(&cmdline) {
+            return true;
+        }
+    }
+    false
+}
+
+fn cmdline_is_openrgb_process(cmdline: &str) -> bool {
+    let argv0 = cmdline.split_whitespace().next().unwrap_or("");
+    let base = Path::new(argv0)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(argv0)
+        .to_ascii_lowercase();
+    if base == "openrgb" || (base.contains("openrgb") && base.ends_with(".appimage")) {
+        return true;
+    }
+    let lower = cmdline.to_ascii_lowercase();
+    (base == "apprun" || base == "apprun.wrapped") && lower.contains(".mount_openrg")
+}
+
+fn check_devices(socket: &Path, openrgb_starting: bool) -> Vec<Finding> {
     let mut findings = Vec::new();
     match daemon_request(socket, &DaemonRequest::Devices) {
         Ok(data) => {
@@ -225,7 +367,10 @@ fn check_devices(socket: &Path) -> Vec<Finding> {
                     .map(|device| {
                         format!(
                             "{} ({})",
-                            device.get("name").and_then(|v| v.as_str()).unwrap_or("device"),
+                            device
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("device"),
                             device
                                 .get("backend")
                                 .and_then(|v| v.as_str())
@@ -233,7 +378,15 @@ fn check_devices(socket: &Path) -> Vec<Finding> {
                         )
                     })
                     .collect();
-                findings.push(pass("detected devices", names.join(", ")));
+                if openrgb_starting {
+                    findings.push(warn(
+                        "detected devices",
+                        format!("OpenRGB starting; currently {}", names.join(", ")),
+                        "wait for OpenRGB detection to finish, then re-run doctor",
+                    ));
+                } else {
+                    findings.push(pass("detected devices", names.join(", ")));
+                }
             }
         }
         Err(err) => findings.push(warn(
@@ -274,32 +427,52 @@ fn check_g512_holders(socket: &Path) -> Vec<Finding> {
             ));
             continue;
         }
-        let labels: Vec<String> = holders.iter().map(Holder::label).collect();
-        let daemon_holds = holders.iter().any(|holder| holder.kind == HolderKind::RgbMasterd);
-        let wine = holders.iter().any(|holder| holder.kind == HolderKind::Wine);
-        let openrgb = holders.iter().any(|holder| holder.kind == HolderKind::OpenRgb);
-        let detail = format!("{} held by {}", keyboard.hidraw.display(), labels.join(", "));
-        if daemon_holds && writes_ok {
-            findings.push(warn(
-                "G512 hidraw",
-                detail,
-                g512_holder_fix(wine, openrgb, true),
-            ));
-        } else if wine || openrgb || !daemon_holds {
-            findings.push(fail(
-                "G512 hidraw",
-                detail,
-                g512_holder_fix(wine, openrgb, false),
-            ));
-        } else {
-            findings.push(warn(
-                "G512 hidraw",
-                detail,
-                "confirm rgb-masterd can write the keyboard, then re-run doctor",
-            ));
-        }
+        findings.push(g512_holder_finding(&keyboard.hidraw, &holders, writes_ok));
     }
     findings
+}
+
+fn g512_holder_finding(hidraw: &Path, holders: &[Holder], writes_ok: bool) -> Finding {
+    let labels: Vec<String> = holders.iter().map(Holder::label).collect();
+    let daemon_holds = holders
+        .iter()
+        .any(|holder| holder.kind == HolderKind::RgbMasterd);
+    let wine = holders.iter().any(|holder| holder.kind == HolderKind::Wine);
+    let openrgb = holders
+        .iter()
+        .any(|holder| holder.kind == HolderKind::OpenRgb);
+    let other = holders
+        .iter()
+        .any(|holder| holder.kind == HolderKind::Other);
+    let mut detail = format!("{} held by {}", hidraw.display(), labels.join(", "));
+    if wine {
+        detail
+            .push_str("; Wine hidraw open is harmless HID enumeration and does not send lighting");
+        detail.push_str(
+            ". Optional: Wine winebus DisableHidraw (HKLM\\System\\CurrentControlSet\\Services\\winebus) can hide HID devices from Wine, but it also affects controllers in Wine apps; rgb-master does not change that setting",
+        );
+    }
+    if !openrgb && !other {
+        if writes_ok
+            || wine && !daemon_holds && holders.iter().all(|holder| holder.kind == HolderKind::Wine)
+        {
+            return pass("G512 hidraw", detail);
+        }
+        return warn(
+            "G512 hidraw",
+            detail,
+            "confirm rgb-masterd can write the keyboard, then re-run doctor",
+        );
+    }
+    if daemon_holds && writes_ok {
+        warn("G512 hidraw", detail, g512_holder_fix(openrgb, other, true))
+    } else {
+        fail(
+            "G512 hidraw",
+            detail,
+            g512_holder_fix(openrgb, other, false),
+        )
+    }
 }
 
 fn g512_writes_succeed(socket: &Path) -> bool {
@@ -309,16 +482,19 @@ fn g512_writes_succeed(socket: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn g512_holder_fix(wine: bool, openrgb: bool, writes_ok: bool) -> String {
+fn g512_holder_fix(openrgb: bool, other: bool, writes_ok: bool) -> String {
     let mut parts: Vec<String> = Vec::new();
     if openrgb {
         parts.push(
-            "leave the OpenRGB SDK server running; in OpenRGB 1.0rc2 open Settings → Supported Devices and disable the Logitech G512 RGB and Logitech G512 detectors, then restart that OpenRGB instance so it stops claiming the keyboard"
+            "leave the OpenRGB SDK server running; rgb-masterd launches OpenRGB with a dedicated config directory that disables the Logitech G512 and Logitech G512 RGB detectors. If a separate OpenRGB GUI still claims the keyboard, disable those detectors in that GUI under Settings → Supported Devices, then restart only that GUI"
                 .into(),
         );
     }
-    if wine {
-        parts.push("stop the Wine process that has the G512 hidraw node open".into());
+    if other {
+        parts.push(
+            "another process has the keyboard open; stop it only if lighting fights rgb-master"
+                .into(),
+        );
     }
     if !writes_ok {
         parts.push("confirm rgb-masterd is running and can write the keyboard".into());
@@ -425,7 +601,11 @@ fn check_journals(since: Option<String>, verbose: bool) -> Vec<Finding> {
         "tray registration",
         matching_lines(
             &blob,
-            &["tray unavailable", "tray runtime failed", "tray registration failed"],
+            &[
+                "tray unavailable",
+                "tray runtime failed",
+                "tray registration failed",
+            ],
         ),
         1,
         "restart rgb-master-tray.service after the graphical session is up",
@@ -444,19 +624,19 @@ fn journal_finding(
     verbose: bool,
     scope: &str,
 ) -> Finding {
-    if verbose {
-        for line in &lines {
-            println!("      {line}");
-        }
-    }
+    let notes = if verbose { lines.clone() } else { Vec::new() };
     if lines.len() >= threshold {
-        warn(
+        let mut finding = warn(
             check,
             format!("{} matching journal line(s) {scope}", lines.len()),
             fix,
-        )
+        );
+        finding.notes = notes;
+        finding
     } else {
-        pass(check, format!("no red flags {scope}"))
+        let mut finding = pass(check, format!("no red flags {scope}"));
+        finding.notes = notes;
+        finding
     }
 }
 
@@ -487,7 +667,11 @@ fn applied_media_path(line: &str) -> Option<String> {
         return None;
     }
     if let Some(rest) = line.split("path=").nth(1) {
-        let path = rest.split_whitespace().next().unwrap_or("").trim_matches('"');
+        let path = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches('"');
         if !path.is_empty() && path != "None" {
             return Some(path.to_string());
         }
@@ -535,7 +719,11 @@ fn hidraw_holders(hidraw: &Path) -> Vec<Holder> {
     };
     let mut holders = Vec::new();
     for entry in proc.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
             continue;
         };
         if pid == self_pid {
@@ -547,7 +735,8 @@ fn hidraw_holders(hidraw: &Path) -> Vec<Holder> {
         let mut holds = false;
         for fd in fds.flatten() {
             if let Ok(target) = fs::read_link(fd.path()) {
-                if target == want || fs::canonicalize(&target).ok().as_deref() == Some(want.as_path())
+                if target == want
+                    || fs::canonicalize(&target).ok().as_deref() == Some(want.as_path())
                 {
                     holds = true;
                     break;
@@ -583,7 +772,7 @@ fn classify_holder(pid: u32) -> Holder {
         || comm.eq_ignore_ascii_case("wine")
         || hay.contains("/wine")
     {
-        (HolderKind::Wine, "Wine".into())
+        (HolderKind::Wine, format!("Wine {comm}"))
     } else if hay.contains("openrgb")
         || hay.contains("apprun.wrapped")
         || hay.contains(".mount_openrg")
@@ -697,6 +886,7 @@ fn pass(check: impl Into<String>, detail: impl Into<String>) -> Finding {
         check: check.into(),
         detail: detail.into(),
         fix: None,
+        notes: Vec::new(),
     }
 }
 
@@ -706,6 +896,7 @@ fn warn(check: impl Into<String>, detail: impl Into<String>, fix: impl Into<Stri
         check: check.into(),
         detail: detail.into(),
         fix: Some(fix.into()),
+        notes: Vec::new(),
     }
 }
 
@@ -715,6 +906,7 @@ fn fail(check: impl Into<String>, detail: impl Into<String>, fix: impl Into<Stri
         check: check.into(),
         detail: detail.into(),
         fix: Some(fix.into()),
+        notes: Vec::new(),
     }
 }
 
@@ -740,5 +932,100 @@ lianli-aio-write applied path=Some(\"/media/one.mp4\")
     fn tray_pattern_ignores_statusnotifier_docs() {
         let blob = "tray uses StatusNotifierItem through ksni\n";
         assert!(matching_lines(blob, &["tray unavailable", "tray runtime failed"]).is_empty());
+    }
+
+    #[test]
+    fn verbose_journal_lines_stay_on_the_finding() {
+        let finding = journal_finding(
+            "",
+            "config-reload bursts",
+            vec!["Config reload triggered via IPC".into()],
+            3,
+            "wait",
+            true,
+            "since start",
+        );
+        assert_eq!(finding.level, Level::Pass);
+        assert_eq!(finding.notes, vec!["Config reload triggered via IPC"]);
+    }
+
+    #[test]
+    fn openrgb_starting_when_child_alive_or_service_just_started() {
+        assert!(openrgb_startup_in_progress(
+            true,
+            true,
+            Some(Duration::from_secs(1)),
+            false
+        ));
+        assert!(openrgb_startup_in_progress(true, false, None, true));
+        assert!(!openrgb_startup_in_progress(
+            true,
+            true,
+            Some(Duration::from_secs(120)),
+            false
+        ));
+        assert!(!openrgb_startup_in_progress(false, false, None, false));
+    }
+
+    #[test]
+    fn wine_holder_is_informational_and_does_not_warn() {
+        let holders = vec![
+            Holder {
+                pid: 10,
+                kind: HolderKind::RgbMasterd,
+                label: "rgb-masterd".into(),
+            },
+            Holder {
+                pid: 11,
+                kind: HolderKind::Wine,
+                label: "Wine winedevice.exe".into(),
+            },
+        ];
+        let finding = g512_holder_finding(Path::new("/dev/hidraw7"), &holders, true);
+        assert_eq!(finding.level, Level::Pass);
+        assert!(finding.detail.contains("Wine"));
+        assert!(finding.detail.contains("harmless"));
+        assert!(finding.fix.is_none());
+        assert!(!finding
+            .detail
+            .to_ascii_lowercase()
+            .contains("stop the wine"));
+    }
+
+    #[test]
+    fn openrgb_process_detection_ignores_unrelated_paths() {
+        assert!(cmdline_is_openrgb_process(
+            "/usr/bin/openrgb --server --server-port 6742"
+        ));
+        assert!(cmdline_is_openrgb_process(
+            "/home/user/Applications/OpenRGB_1.0rc2_x86_64.AppImage --server"
+        ));
+        assert!(cmdline_is_openrgb_process(
+            "/tmp/.mount_OpenRGabc/AppRun.wrapped --server --config /home/user/.config/rgb-master/openrgb"
+        ));
+        assert!(!cmdline_is_openrgb_process(
+            "/tmp/rgb-daemon/openrgb_launch-test --nocapture"
+        ));
+    }
+
+    #[test]
+    fn openrgb_holder_still_warns_when_writes_succeed() {
+        let holders = vec![
+            Holder {
+                pid: 10,
+                kind: HolderKind::RgbMasterd,
+                label: "rgb-masterd".into(),
+            },
+            Holder {
+                pid: 12,
+                kind: HolderKind::OpenRgb,
+                label: "OpenRGB AppImage/SDK server".into(),
+            },
+        ];
+        let finding = g512_holder_finding(Path::new("/dev/hidraw7"), &holders, true);
+        assert_eq!(finding.level, Level::Warn);
+        let fix = finding.fix.expect("fix");
+        assert!(fix.contains("dedicated config"));
+        assert!(!fix.to_ascii_lowercase().contains("stop the wine"));
     }
 }

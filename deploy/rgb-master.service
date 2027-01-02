@@ -14,8 +14,8 @@ RuntimeDirectory=rgb-master
 RuntimeDirectoryMode=0755
 # Hardware nodes used here are reachable without root when udev/uaccess grants
 # the logged-in user hidraw, I2C, and the lianli-daemon socket. Prefer the
-# user unit in deploy/rgb-master.user.service so OpenRGB keeps the user's
-# sizes.ors and detector settings.
+# user unit in deploy/rgb-master.user.service so OpenRGB can copy the user's
+# sizes.ors into the dedicated managed config directory.
 
 [Install]
 WantedBy=multi-user.target
