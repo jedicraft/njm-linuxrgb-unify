@@ -1,5 +1,5 @@
 use crate::client::LianLiClient;
-use crate::protocol::{LcdConfig, RgbDeviceCapabilities, RgbEffect};
+use crate::protocol::{RgbDeviceCapabilities, RgbEffect};
 use rgb_core::backend::{BackendAvailability, LcdControl, LightingBackend};
 use rgb_core::color::Rgb;
 use rgb_core::device::{BackendKind, DeviceId, DiscoveredDevice, ZoneInfo};
@@ -367,23 +367,20 @@ fn apply_lcd_media(client: &mut LianLiClient, device_id: &str, setting: &LcdSett
     if existing.as_ref() == Some(&merged) {
         return Ok(());
     }
-    let lcd: LcdConfig = serde_json::from_value(merged.clone()).map_err(|e| {
-        CoreError::msg(format!(
-            "merged LCD config is not valid for lianli-daemon 1.1.6: {e}"
-        ))
-    })?;
-    if matches!(
-        lcd.media_type.to_ascii_lowercase().as_str(),
-        "video" | "image" | "gif"
-    ) && lcd.path.as_deref().unwrap_or("").is_empty()
-    {
+    let media_type = merged
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let path = merged.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    if matches!(media_type.as_str(), "video" | "image" | "gif") && path.is_empty() {
         return Err(CoreError::msg(
             "LCD media write requires an existing or explicit media path",
         ));
     }
     let ipc_id = lcd_ipc_device_id(&merged);
     client
-        .set_lcd_media(&ipc_id, lcd)
+        .set_lcd_media(&ipc_id, merged)
         .map_err(|e| CoreError::msg(e.to_string()))
 }
 

@@ -44,9 +44,24 @@ pub enum IpcRequest {
     GetConfig,
     GetRgbCapabilities,
     GetTelemetry,
+    ListSensors,
+    GetLcdTemplates,
+    CheckMediaAccess {
+        lcds: Vec<serde_json::Value>,
+        templates: Vec<serde_json::Value>,
+    },
+    RenderTemplatePreview {
+        template: serde_json::Value,
+        width: u32,
+        height: u32,
+    },
+    RetryMedia,
     Guarded {
         guard: WriteGuard,
         request: Box<IpcRequest>,
+    },
+    SetConfig {
+        config: serde_json::Value,
     },
     SetRgbEffect {
         device_id: String,
@@ -60,7 +75,7 @@ pub enum IpcRequest {
     },
     SetLcdMedia {
         device_id: String,
-        config: LcdConfig,
+        config: serde_json::Value,
     },
     SetLcdBrightness {
         device_id: String,
@@ -227,5 +242,17 @@ pub struct DeviceInfo {
     #[serde(default)]
     pub has_rgb: bool,
     #[serde(default)]
+    pub has_fan: bool,
+    #[serde(default)]
+    pub has_pump: bool,
+    #[serde(default)]
+    pub has_pump_control: bool,
+    #[serde(default)]
+    pub fan_count: Option<u8>,
+    #[serde(default)]
     pub rgb_zone_count: Option<u8>,
+    #[serde(default)]
+    pub screen_width: Option<u32>,
+    #[serde(default)]
+    pub screen_height: Option<u32>,
 }

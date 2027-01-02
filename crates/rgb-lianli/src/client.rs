@@ -1,6 +1,6 @@
 use crate::error::{LianLiError, Result};
 use crate::protocol::{
-    DaemonInfo, IpcRequest, IpcResponse, LcdConfig, RgbEffect, WriteGuard, DEFAULT_SYSTEM_SOCKET,
+    DaemonInfo, IpcRequest, IpcResponse, RgbEffect, WriteGuard, DEFAULT_SYSTEM_SOCKET,
 };
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -96,10 +96,10 @@ impl LianLiClient {
         })
     }
 
-    pub fn set_lcd_media(&mut self, device_id: &str, config: LcdConfig) -> Result<()> {
+    pub fn set_lcd_media(&mut self, device_id: &str, config: serde_json::Value) -> Result<()> {
         self.guarded(IpcRequest::SetLcdMedia {
             device_id: device_id.to_string(),
-            config: BoxConfig(config).0,
+            config,
         })
     }
 
@@ -115,7 +115,66 @@ impl LianLiClient {
         self.guarded(IpcRequest::SetRgbConfig { config })
     }
 
+    pub fn set_config(&mut self, config: serde_json::Value) -> Result<()> {
+        self.guarded(IpcRequest::SetConfig { config })
+    }
+
+    pub fn list_sensors(&mut self) -> Result<serde_json::Value> {
+        match self.call(IpcRequest::ListSensors)? {
+            IpcResponse::Ok { data } => Ok(data),
+            IpcResponse::Error { message } => Err(LianLiError::Daemon(message)),
+        }
+    }
+
+    pub fn get_lcd_templates(&mut self) -> Result<serde_json::Value> {
+        match self.call(IpcRequest::GetLcdTemplates)? {
+            IpcResponse::Ok { data } => Ok(data),
+            IpcResponse::Error { message } => Err(LianLiError::Daemon(message)),
+        }
+    }
+
+    pub fn check_media_access(
+        &mut self,
+        lcds: Vec<serde_json::Value>,
+        templates: Vec<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        match self.call_timeout(
+            IpcRequest::CheckMediaAccess { lcds, templates },
+            Duration::from_secs(8),
+        )? {
+            IpcResponse::Ok { data } => Ok(data),
+            IpcResponse::Error { message } => Err(LianLiError::Daemon(message)),
+        }
+    }
+
+    pub fn render_template_preview(
+        &mut self,
+        template: serde_json::Value,
+        width: u32,
+        height: u32,
+    ) -> Result<serde_json::Value> {
+        match self.call_timeout(
+            IpcRequest::RenderTemplatePreview {
+                template,
+                width,
+                height,
+            },
+            Duration::from_secs(8),
+        )? {
+            IpcResponse::Ok { data } => Ok(data),
+            IpcResponse::Error { message } => Err(LianLiError::Daemon(message)),
+        }
+    }
+
+    pub fn retry_media(&mut self) -> Result<()> {
+        self.guarded(IpcRequest::RetryMedia)
+    }
+
     fn guarded(&mut self, request: IpcRequest) -> Result<()> {
+        self.guarded_data(request).map(|_| ())
+    }
+
+    fn guarded_data(&mut self, request: IpcRequest) -> Result<serde_json::Value> {
         let info = match &self.info {
             Some(info) => info.clone(),
             None => self.daemon_info()?,
@@ -125,15 +184,19 @@ impl LianLiClient {
             guard,
             request: Box::new(request),
         })? {
-            IpcResponse::Ok { .. } => Ok(()),
+            IpcResponse::Ok { data } => Ok(data),
             IpcResponse::Error { message } => Err(LianLiError::Daemon(message)),
         }
     }
 
     fn call(&mut self, request: IpcRequest) -> Result<IpcResponse> {
+        self.call_timeout(request, Duration::from_secs(5))
+    }
+
+    fn call_timeout(&mut self, request: IpcRequest, timeout: Duration) -> Result<IpcResponse> {
         let mut stream = UnixStream::connect(&self.socket_path)?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
         let mut line = serde_json::to_string(&request)?;
         line.push('\n');
         stream.write_all(line.as_bytes())?;
@@ -147,6 +210,3 @@ impl LianLiClient {
         Ok(serde_json::from_str(response.trim())?)
     }
 }
-
-// Helper to keep SetLcdMedia field named `config` without clippy noise.
-struct BoxConfig(LcdConfig);

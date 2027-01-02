@@ -53,6 +53,11 @@ async fn main() -> anyhow::Result<()> {
 
     let runtime = Arc::new(Mutex::new(DaemonRuntime::new(config.clone())));
     runtime.lock().await.keyboard.spawn();
+    let lianli_socket = rgb_lianli::resolve_lianli_socket(&config.lianli_socket);
+    match rgb_lianli::migrate_staged_media(&lianli_socket) {
+        Ok(()) => info!("LCD media migration checked"),
+        Err(err) => warn!(error = %err, "LCD media migration skipped"),
+    }
     let socket = config.socket_path.clone();
     let serve_runtime = runtime.clone();
     let serve = ipc_server::serve(&socket, serve_runtime);

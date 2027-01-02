@@ -1,7 +1,7 @@
 //! Validate rgb-lianli IPC JSON against the request/config shapes used by
 //! lian-li-linux v1.1.6 (`SetLcdMedia`, `SetRgbEffect`, `LcdConfig`).
 
-use rgb_lianli::protocol::{IpcRequest, LcdConfig, RgbEffect, WriteGuard};
+use rgb_lianli::protocol::{IpcRequest, RgbEffect, WriteGuard};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -107,17 +107,14 @@ fn guarded_rgb_and_lcd_requests_match_v116_shapes() {
 
     let lcd = IpcRequest::SetLcdMedia {
         device_id: "serial:hid:0416:7395:1-10.1".into(),
-        config: LcdConfig {
-            index: None,
-            serial: Some("hid:0416:7395:1-10.1".into()),
-            media_type: "video".into(),
-            path: Some("/var/lib/lianli/media/loop.mp4".into()),
-            fps: Some(30.0),
-            rgb: Some([90, 35, 120]),
-            orientation: 0.0,
-            template_id: None,
-            brightness: None,
-        },
+        config: serde_json::json!({
+            "serial": "hid:0416:7395:1-10.1",
+            "type": "video",
+            "path": "/var/lib/lianli/media/loop.mp4",
+            "fps": 30.0,
+            "rgb": [90, 35, 120],
+            "orientation": 0.0
+        }),
     };
     let parsed: UpstreamRequest = serde_json::from_value(serde_json::to_value(&lcd).unwrap()).unwrap();
     match parsed {

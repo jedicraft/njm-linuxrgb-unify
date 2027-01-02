@@ -8,7 +8,12 @@ use eframe::egui::{self, RichText};
 use rgb_coolercontrol::SessionPhase;
 use rgb_core::color::Rgb;
 
-pub fn draw_dashboard(ui: &mut egui::Ui, model: &UiModel, cooling: &CoolingView) {
+pub fn draw_dashboard(
+    ui: &mut egui::Ui,
+    model: &UiModel,
+    cooling: &CoolingView,
+    lianli: &crate::lianli::LianLiView,
+) {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -44,13 +49,15 @@ pub fn draw_dashboard(ui: &mut egui::Ui, model: &UiModel, cooling: &CoolingView)
             if stacked {
                 draw_lighting_summary(ui, model);
                 ui.add_space(theme::SPACE_MD);
-                draw_cooling_summary(ui, cooling);
+                draw_cooling_summary(ui, cooling, lianli);
             } else {
                 ui.columns(2, |columns| {
                     draw_lighting_summary(&mut columns[0], model);
-                    draw_cooling_summary(&mut columns[1], cooling);
+                    draw_cooling_summary(&mut columns[1], cooling, lianli);
                 });
             }
+            ui.add_space(theme::SPACE_MD);
+            draw_aio_summary(ui, lianli);
         });
 }
 
@@ -79,7 +86,11 @@ fn draw_lighting_summary(ui: &mut egui::Ui, model: &UiModel) {
     });
 }
 
-fn draw_cooling_summary(ui: &mut egui::Ui, cooling: &CoolingView) {
+fn draw_cooling_summary(
+    ui: &mut egui::Ui,
+    cooling: &CoolingView,
+    lianli: &crate::lianli::LianLiView,
+) {
     theme::panel_frame().show(ui, |ui| {
         widgets::section_title(ui, "Fans");
         match &cooling.phase {
@@ -100,11 +111,25 @@ fn draw_cooling_summary(ui: &mut egui::Ui, cooling: &CoolingView) {
                                 &format!("{} · {:.1} °C", temp.label, temp.temp),
                             );
                         }
+                        if featured_temps(&snapshot.temps)
+                            .iter()
+                            .all(|(kind, _)| *kind != FeaturedTemp::Liquid)
+                        {
+                            if let Some(liquid) = lianli.snapshot.liquid_c {
+                                widgets::temp_chip(
+                                    ui,
+                                    "AIO liquid",
+                                    &format!("{liquid:.1} °C"),
+                                    "Galahad II Vision coolant",
+                                );
+                            }
+                        }
                     });
                     ui.add_space(theme::SPACE_SM);
                     if snapshot.channels.is_empty() {
                         widgets::muted(ui, "No fan channels reported.");
                     }
+                    draw_aio_compare(ui, snapshot, lianli);
                     for channel in &snapshot.channels {
                         ui.horizontal(|ui| {
                             widgets::nowrap_label(
@@ -134,6 +159,16 @@ fn draw_cooling_summary(ui: &mut egui::Ui, cooling: &CoolingView) {
                                         .unwrap_or_else(|| "—".into())
                                 ),
                             );
+                            if let Some(aio_rpm) =
+                                crate::lianli::compare_rpm(channel, &lianli.snapshot)
+                            {
+                                widgets::nowrap_label(
+                                    ui,
+                                    RichText::new(format!("AIO telemetry {aio_rpm} RPM"))
+                                        .color(theme::ACCENT_SELECT)
+                                        .strong(),
+                                );
+                            }
                         });
                     }
                 } else {
@@ -147,6 +182,90 @@ fn draw_cooling_summary(ui: &mut egui::Ui, cooling: &CoolingView) {
                 ui.colored_label(theme::WARN, reason);
             }
         }
+    });
+}
+
+fn draw_aio_compare(
+    ui: &mut egui::Ui,
+    snapshot: &rgb_coolercontrol::CoolingSnapshot,
+    lianli: &crate::lianli::LianLiView,
+) {
+    if !lianli.snapshot.available {
+        return;
+    }
+    let pump = lianli.snapshot.pump.as_ref().and_then(|pump| pump.rpm);
+    let fan = lianli.snapshot.fans.first().and_then(|fan| fan.rpm);
+    if pump.is_none() && fan.is_none() {
+        return;
+    }
+    ui.add_space(theme::SPACE_SM);
+    widgets::section_title(ui, "Header vs AIO tach");
+    widgets::muted(
+        ui,
+        "Compare the motherboard header RPM with the Galahad telemetry. The names stay as they are until that comparison is confirmed.",
+    );
+    for channel in &snapshot.channels {
+        let Some(aio_rpm) = crate::lianli::compare_rpm(channel, &lianli.snapshot) else {
+            continue;
+        };
+        ui.label(format!(
+            "{} ({}): header {} RPM · AIO {} RPM",
+            channel.label,
+            channel.channel,
+            channel
+                .rpm
+                .map(|rpm| rpm.to_string())
+                .unwrap_or_else(|| "—".into()),
+            aio_rpm
+        ));
+    }
+    if let (Some(pump), Some(fan)) = (pump, fan) {
+        ui.label(format!("AIO reports pump {pump} RPM and fan {fan} RPM."));
+    }
+}
+
+fn draw_aio_summary(ui: &mut egui::Ui, lianli: &crate::lianli::LianLiView) {
+    theme::panel_frame().show(ui, |ui| {
+        widgets::section_title(ui, "Lian Li AIO");
+        if !lianli.snapshot.available {
+            ui.colored_label(
+                theme::WARN,
+                lianli
+                    .snapshot
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "lian-li-linux is not available.".into()),
+            );
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if let Some(liquid) = lianli.snapshot.liquid_c {
+                widgets::temp_chip(ui, "Liquid", &format!("{liquid:.1} °C"), "AIO coolant");
+            }
+            if let Some(pump) = &lianli.snapshot.pump {
+                widgets::nowrap_label(
+                    ui,
+                    format!(
+                        "Pump {}",
+                        pump.rpm
+                            .map(|rpm| format!("{rpm} RPM"))
+                            .unwrap_or_else(|| "— RPM".into())
+                    ),
+                );
+            }
+            for fan in &lianli.snapshot.fans {
+                widgets::nowrap_label(
+                    ui,
+                    format!(
+                        "{} {}",
+                        fan.label,
+                        fan.rpm
+                            .map(|rpm| format!("{rpm} RPM"))
+                            .unwrap_or_else(|| "— RPM".into())
+                    ),
+                );
+            }
+        });
     });
 }
 

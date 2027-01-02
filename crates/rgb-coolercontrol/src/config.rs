@@ -86,6 +86,25 @@ impl CoolingConfig {
             .map(String::as_str)
     }
 
+    /// User name from cooling.toml, otherwise the board default for this header.
+    pub fn resolved_name(
+        &self,
+        device_uid: &str,
+        device_name: &str,
+        channel: &str,
+        fallback: Option<&str>,
+    ) -> String {
+        if let Some(name) = self.friendly_name(device_uid, channel) {
+            return name.to_string();
+        }
+        if let Some(header) = crate::board::header_default(device_uid, device_name, channel) {
+            return header.name.to_string();
+        }
+        fallback
+            .map(str::to_string)
+            .unwrap_or_else(|| channel.to_string())
+    }
+
     pub fn set_friendly_name(&mut self, device_uid: &str, channel: &str, name: &str) {
         let key = channel_key(device_uid, channel);
         let trimmed = name.trim();
@@ -108,19 +127,31 @@ impl CoolingConfig {
     }
 
     pub fn is_pump(&self, device_uid: &str, channel: &str) -> bool {
-        self.channel_pumps
+        self.is_pump_on(device_uid, device_uid, channel)
+    }
+
+    pub fn is_pump_on(&self, device_uid: &str, device_name: &str, channel: &str) -> bool {
+        if let Some(pump) = self
+            .channel_pumps
             .get(&channel_key(device_uid, channel))
             .copied()
+        {
+            return pump;
+        }
+        crate::board::header_default(device_uid, device_name, channel)
+            .map(|header| header.pump)
+            .unwrap_or(false)
+    }
+
+    pub fn locked_automatic(&self, device_uid: &str, device_name: &str, channel: &str) -> bool {
+        crate::board::header_default(device_uid, device_name, channel)
+            .map(|header| header.locked_automatic)
             .unwrap_or(false)
     }
 
     pub fn set_pump(&mut self, device_uid: &str, channel: &str, pump: bool) {
-        let key = channel_key(device_uid, channel);
-        if pump {
-            self.channel_pumps.insert(key, true);
-        } else {
-            self.channel_pumps.remove(&key);
-        }
+        self.channel_pumps
+            .insert(channel_key(device_uid, channel), pump);
     }
 }
 
@@ -137,4 +168,39 @@ pub fn config_dir() -> PathBuf {
         return PathBuf::from(home).join(".config").join("rgb-master");
     }
     PathBuf::from("rgb-master")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn user_cooling_toml_overrides_board_defaults() {
+        let _guard = ENV.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("board_vendor"), "ASUSTeK COMPUTER INC.\n").unwrap();
+        std::fs::write(
+            dir.path().join("board_name"),
+            "ROG MAXIMUS Z790 DARK HERO\n",
+        )
+        .unwrap();
+        std::env::set_var("RGB_MASTER_DMI_DIR", dir.path());
+        let mut config = CoolingConfig::default();
+        assert_eq!(
+            config.resolved_name("nct6798", "nct6798", "fan2", Some("fan2")),
+            "CPU Fan"
+        );
+        assert!(config.is_pump_on("nct6798", "nct6798", "fan7"));
+        config.set_friendly_name("nct6798", "fan2", "Radiator intake");
+        config.set_pump("nct6798", "fan7", false);
+        assert_eq!(
+            config.resolved_name("nct6798", "nct6798", "fan2", Some("fan2")),
+            "Radiator intake"
+        );
+        assert!(!config.is_pump_on("nct6798", "nct6798", "fan7"));
+        std::env::remove_var("RGB_MASTER_DMI_DIR");
+    }
 }

@@ -7,10 +7,24 @@ use eframe::egui::{self, Color32, Pos2, RichText, Sense, Stroke, Vec2};
 use rgb_coolercontrol::{SessionPhase, TempLive};
 use std::collections::BTreeMap;
 
-pub fn draw_temperatures(ui: &mut egui::Ui, cooling: &CoolingView) {
+pub fn draw_temperatures(
+    ui: &mut egui::Ui,
+    cooling: &CoolingView,
+    lianli: &crate::lianli::LianLiView,
+) {
     widgets::section_title(ui, "Temperatures");
     widgets::muted(ui, "Monitoring only. Fan controls stay on the Fans tab.");
     ui.add_space(theme::SPACE_SM);
+
+    if let Some(liquid) = lianli.snapshot.liquid_c {
+        temp_chip(
+            ui,
+            "AIO liquid",
+            &format!("{liquid:.1} °C"),
+            "Galahad II Vision coolant from lianli-daemon",
+        );
+        ui.add_space(theme::SPACE_SM);
+    }
 
     match &cooling.phase {
         SessionPhase::Unavailable { reason } => {

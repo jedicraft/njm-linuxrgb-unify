@@ -133,6 +133,21 @@ pub enum DaemonRequest {
     },
     #[serde(rename = "keyboard-stats")]
     KeyboardStats,
+    #[serde(rename = "lianli-aio")]
+    LianliAio,
+    #[serde(rename = "lianli-aio-write")]
+    LianliAioWrite { patch: serde_json::Value },
+    #[serde(rename = "lianli-check-media")]
+    LianliCheckMedia {
+        path: String,
+        media_type: String,
+    },
+    #[serde(rename = "lianli-import-media")]
+    LianliImportMedia { path: String },
+    #[serde(rename = "lianli-preview")]
+    LianliPreview { template_id: String },
+    #[serde(rename = "lianli-retry-media")]
+    LianliRetryMedia,
 }
 
 /// Live reactive-loop counters. Paths only; never key codes.

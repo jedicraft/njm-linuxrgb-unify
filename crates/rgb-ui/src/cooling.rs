@@ -895,6 +895,12 @@ fn draw_channel_editor(
                 "This channel is a pump. Keep it at 60% or higher unless you know the loop can take less.",
             );
         }
+        if channel.locked_automatic {
+            ui.colored_label(
+                WARN,
+                "This header is locked to Automatic (BIOS). Leave it unmanaged.",
+            );
+        }
         if !channel.controllable {
             ui.label("This channel is monitor-only.");
             return;
@@ -1260,6 +1266,7 @@ mod tests {
             owned_profile: None,
             pump: label.to_ascii_lowercase().contains("pump")
                 || name.to_ascii_lowercase().contains("pump"),
+            locked_automatic: false,
         }
     }
 
