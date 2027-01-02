@@ -54,6 +54,9 @@ struct Args {
     /// Internal: this `--window` was spawned by the tray and must not delegate back.
     #[arg(long, default_value_t = false, hide = true)]
     from_tray: bool,
+    /// Render this many frames, then exit. Used by the headless smoke test.
+    #[arg(long, hide = true)]
+    smoke_frames: Option<u32>,
 }
 
 fn main() -> eframe::Result<()> {
@@ -81,12 +84,15 @@ fn main() -> eframe::Result<()> {
         let client = Client::new(socket);
         return run_window(
             client,
-            args.screenshot_window,
-            args.screenshot_menu,
-            args.cooling,
-            RaiseRequest::new(),
-            args.screenshot_view,
-            args.screenshot_size,
+            WindowLaunch {
+                screenshot_window: args.screenshot_window,
+                screenshot_menu: args.screenshot_menu,
+                cooling: args.cooling,
+                raise: RaiseRequest::new(),
+                screenshot_view: args.screenshot_view,
+                screenshot_size: args.screenshot_size,
+                smoke_frames: args.smoke_frames,
+            },
         );
     }
 
@@ -94,30 +100,37 @@ fn main() -> eframe::Result<()> {
         if args.demo {
             return run_window(
                 Client::new(socket),
-                None,
-                None,
-                args.cooling,
-                RaiseRequest::new(),
-                args.screenshot_view.or_else(|| {
-                    Some(if args.cooling {
-                        "cooling".into()
-                    } else {
-                        "dashboard".into()
-                    })
-                }),
-                args.screenshot_size,
+                WindowLaunch {
+                    screenshot_window: None,
+                    screenshot_menu: None,
+                    cooling: args.cooling,
+                    raise: RaiseRequest::new(),
+                    screenshot_view: args.screenshot_view.or_else(|| {
+                        Some(if args.cooling {
+                            "cooling".into()
+                        } else {
+                            "dashboard".into()
+                        })
+                    }),
+                    screenshot_size: args.screenshot_size,
+                    smoke_frames: args.smoke_frames,
+                },
             );
         }
         if args.from_tray {
-            return run_window_process(socket, args.cooling);
+            return run_window_process(socket, args.cooling, args.smoke_frames);
         }
-        return run_window_or_delegate(socket, args.cooling);
+        return run_window_or_delegate(socket, args.cooling, args.smoke_frames);
     }
 
     run_tray_process(socket, args.socket)
 }
 
-fn run_window_or_delegate(socket: PathBuf, cooling: bool) -> eframe::Result<()> {
+fn run_window_or_delegate(
+    socket: PathBuf,
+    cooling: bool,
+    smoke_frames: Option<u32>,
+) -> eframe::Result<()> {
     if tray_instance_running() {
         let token = activation_token();
         if request_tray_open_tab(token, cooling, Duration::from_secs(1)) {
@@ -126,10 +139,14 @@ fn run_window_or_delegate(socket: PathBuf, cooling: bool) -> eframe::Result<()> 
         }
         tracing::warn!("tray is running but did not accept the open request");
     }
-    run_window_process(socket, cooling)
+    run_window_process(socket, cooling, smoke_frames)
 }
 
-fn run_window_process(socket: PathBuf, cooling: bool) -> eframe::Result<()> {
+fn run_window_process(
+    socket: PathBuf,
+    cooling: bool,
+    smoke_frames: Option<u32>,
+) -> eframe::Result<()> {
     let _lock = match try_acquire_window_lock() {
         Ok(Some(lock)) => lock,
         Ok(None) => {
@@ -164,7 +181,18 @@ fn run_window_process(socket: PathBuf, cooling: bool) -> eframe::Result<()> {
         }
     };
     tracing::info!("control window open");
-    let result = run_window(Client::new(socket), None, None, cooling, raise, None, None);
+    let result = run_window(
+        Client::new(socket),
+        WindowLaunch {
+            screenshot_window: None,
+            screenshot_menu: None,
+            cooling,
+            raise,
+            screenshot_view: None,
+            screenshot_size: None,
+            smoke_frames,
+        },
+    );
     tracing::info!("control window close");
     result
 }
@@ -174,7 +202,7 @@ fn run_tray_process(socket: PathBuf, socket_arg: Option<PathBuf>) -> eframe::Res
         Ok(Some(lock)) => lock,
         Ok(None) => {
             tracing::info!("rgb-master tray already running; opening the control window");
-            return run_window_or_delegate(socket, false);
+            return run_window_or_delegate(socket, false, None);
         }
         Err(err) => {
             tracing::warn!(error = %err, "could not acquire tray lock");
@@ -416,15 +444,26 @@ fn parse_screenshot_size(value: &str) -> Option<[f32; 2]> {
     Some([width.parse().ok()?, height.parse().ok()?])
 }
 
-fn run_window(
-    client: Client,
+struct WindowLaunch {
     screenshot_window: Option<PathBuf>,
     screenshot_menu: Option<PathBuf>,
     cooling: bool,
     raise: RaiseRequest,
     screenshot_view: Option<String>,
     screenshot_size: Option<String>,
-) -> eframe::Result<()> {
+    smoke_frames: Option<u32>,
+}
+
+fn run_window(client: Client, launch: WindowLaunch) -> eframe::Result<()> {
+    let WindowLaunch {
+        screenshot_window,
+        screenshot_menu,
+        cooling,
+        raise,
+        screenshot_view,
+        screenshot_size,
+        smoke_frames,
+    } = launch;
     let (icon_w, icon_h, icon_rgba) = crate::icon::rgba_icon_sized(64);
     let icon = egui::IconData {
         rgba: icon_rgba,
@@ -502,6 +541,7 @@ fn run_window(
                 tab,
                 raise,
                 parsed_view,
+                smoke_frames,
             )))
         }),
     )

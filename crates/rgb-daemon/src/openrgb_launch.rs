@@ -413,6 +413,10 @@ impl ManagedOpenRgb {
         self.launched_at.elapsed() >= OPENRGB_READY_GRACE
     }
 
+    pub fn launched_for(&self) -> Duration {
+        self.launched_at.elapsed()
+    }
+
     pub fn stderr_text(&self) -> String {
         self.stderr_tail.lock().unwrap().join("\n")
     }
@@ -492,6 +496,130 @@ fn log_openrgb_exit(pid: u32, status: ExitStatus, stderr: &str) {
 pub fn should_restart_managed_launch(alive: bool, grace_elapsed: bool, listening: bool) -> bool {
     let _ = grace_elapsed;
     !listening && !alive
+}
+
+/// A launch that dies before OpenRGB can bind is a quick failure.
+/// AppImage FUSE failures exit in well under this window.
+pub const OPENRGB_QUICK_FAILURE_WINDOW: Duration = Duration::from_secs(15);
+/// Stop relaunching after this many quick failures in a row.
+pub const OPENRGB_MAX_QUICK_FAILURES: u32 = 5;
+pub const OPENRGB_BACKOFF_START: Duration = Duration::from_secs(1);
+pub const OPENRGB_BACKOFF_CAP: Duration = Duration::from_secs(30);
+
+/// Shared with the daemon status path so doctor and the UI can show why
+/// OpenRGB stopped being relaunched.
+#[derive(Debug, Clone, Default)]
+pub struct OpenRgbLaunchStatus {
+    pub gave_up: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrashLoopDecision {
+    pub delay: Duration,
+    pub give_up: bool,
+    pub quick_failures: u32,
+}
+
+/// Exponential backoff for an OpenRGB child that exits quickly or fails to start.
+#[derive(Debug, Clone)]
+pub struct OpenRgbCrashLoop {
+    quick_failures: u32,
+    delay: Duration,
+    gave_up: bool,
+    reason: Option<String>,
+}
+
+impl Default for OpenRgbCrashLoop {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OpenRgbCrashLoop {
+    pub fn new() -> Self {
+        Self {
+            quick_failures: 0,
+            delay: OPENRGB_BACKOFF_START,
+            gave_up: false,
+            reason: None,
+        }
+    }
+
+    pub fn gave_up(&self) -> bool {
+        self.gave_up
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
+    pub fn status(&self) -> OpenRgbLaunchStatus {
+        OpenRgbLaunchStatus {
+            gave_up: self.gave_up,
+            reason: self.reason.clone(),
+        }
+    }
+
+    /// The SDK is up, or the launch survived the quick-failure window.
+    pub fn note_healthy(&mut self) {
+        self.quick_failures = 0;
+        self.delay = OPENRGB_BACKOFF_START;
+        self.gave_up = false;
+        self.reason = None;
+    }
+
+    /// Record a launch that exited before it could serve the SDK, or that
+    /// failed to start. `lived` is how long the launch set stayed alive.
+    pub fn note_failure(&mut self, lived: Duration, detail: &str) -> CrashLoopDecision {
+        let quick = lived < OPENRGB_QUICK_FAILURE_WINDOW;
+        if quick {
+            self.quick_failures = self.quick_failures.saturating_add(1);
+        } else {
+            self.quick_failures = 0;
+        }
+        let mut reason = launch_failure_reason(detail);
+        if quick && self.quick_failures >= OPENRGB_MAX_QUICK_FAILURES {
+            self.gave_up = true;
+            reason.push_str(&format!(
+                " Stopped relaunching after {} quick failures.",
+                self.quick_failures
+            ));
+            self.reason = Some(reason);
+            return CrashLoopDecision {
+                delay: self.delay,
+                give_up: true,
+                quick_failures: self.quick_failures,
+            };
+        }
+        self.reason = Some(reason);
+        let delay = self.delay;
+        self.delay = (self.delay * 2).min(OPENRGB_BACKOFF_CAP);
+        CrashLoopDecision {
+            delay,
+            give_up: false,
+            quick_failures: self.quick_failures,
+        }
+    }
+}
+
+pub fn launch_failure_reason(detail: &str) -> String {
+    let detail = detail.trim();
+    if detail_looks_like_fuse_failure(detail) {
+        "OpenRGB AppImage failed to mount (FUSE). NoNewPrivileges on rgb-master.service blocks the setuid fusermount helper.".to_string()
+    } else if detail.is_empty() {
+        "OpenRGB exited before the SDK was ready".to_string()
+    } else {
+        format!("OpenRGB launch failed: {detail}")
+    }
+}
+
+pub fn detail_looks_like_fuse_failure(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("cannot mount appimage")
+        || lower.contains("please check your fuse")
+        || lower.contains("fusermount")
+        || (lower.contains("fuse") && lower.contains("mount"))
 }
 
 /// Processes left over from an earlier launch of this OpenRGB binary or its

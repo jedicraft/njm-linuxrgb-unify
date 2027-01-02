@@ -10,7 +10,10 @@ Type=simple
 ExecStart=@BINDIR@/rgb-masterd --config @CONFIG@ --profile-dir @PROFILE_DIR@ --socket @SOCKET@
 Restart=on-failure
 RestartSec=2
-NoNewPrivileges=yes
+# Do not set NoNewPrivileges. rgb-masterd launches the user's OpenRGB AppImage,
+# and a type-2 AppImage mounts itself through the setuid fusermount/fusermount3
+# helper. NoNewPrivileges blocks that helper, so OpenRGB exits immediately and
+# KDE reports "Cannot mount AppImage, please check your FUSE setup".
 # OpenRGB is given 12 s to exit on SIGTERM, then SIGKILL. Leave room for that.
 TimeoutStopSec=25
 

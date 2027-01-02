@@ -23,6 +23,11 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 eframe = { version = "0.33.3", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts"] }
+# eframe 0.33 turns wgpu default features off, so wgpu 27 is built with only
+# `std`. Instance::new then panics because no Linux backend is enabled.
+# vulkan is the NVIDIA/Wayland path; gles is the GL fallback for X11 and
+# software rasterizers such as llvmpipe.
+wgpu = { version = "27.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "gles"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 ksni = "0.4.1"
 tokio = { workspace = true }
@@ -35,3 +40,7 @@ ashpd = { version = "0.14", default-features = false, features = ["tokio", "file
 tempfile = { workspace = true }
 rgb-openrgb = { workspace = true }
 rgb-daemon = { path = "../rgb-daemon", version = "0.1.0" }
+wgpu = { version = "27.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "gles"] }
+ksni = "0.4.1"
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "file_chooser"] }
+tokio = { workspace = true }

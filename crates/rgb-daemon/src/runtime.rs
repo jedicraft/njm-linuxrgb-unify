@@ -47,6 +47,7 @@ pub struct DaemonRuntime {
     persist_after: Option<Instant>,
     openrgb_closed: bool,
     pub lcd_media_migrated: std::sync::atomic::AtomicBool,
+    pub openrgb_launch_status: Arc<std::sync::Mutex<crate::openrgb_launch::OpenRgbLaunchStatus>>,
 }
 
 impl DaemonRuntime {
@@ -86,6 +87,9 @@ impl DaemonRuntime {
             persist_after: None,
             openrgb_closed: false,
             lcd_media_migrated: std::sync::atomic::AtomicBool::new(false),
+            openrgb_launch_status: Arc::new(std::sync::Mutex::new(
+                crate::openrgb_launch::OpenRgbLaunchStatus::default(),
+            )),
         }
     }
 
@@ -576,6 +580,11 @@ impl DaemonRuntime {
             gui_without_sdk_reason(&self.config.openrgb_host, self.config.openrgb_port)
         {
             return BackendAvailability::down(reason);
+        }
+        if let Ok(status) = self.openrgb_launch_status.lock() {
+            if let Some(reason) = status.reason.clone() {
+                return BackendAvailability::down(reason);
+            }
         }
         availability
     }

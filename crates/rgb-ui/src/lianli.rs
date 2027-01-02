@@ -1235,5 +1235,10 @@ mod tests {
             file_uri_to_path("file:///tmp/media/clip%20one.mp4").as_deref(),
             Some("/tmp/media/clip one.mp4")
         );
+        assert_eq!(
+            file_uri_to_path("file://localhost/home/nick/loop.webm").as_deref(),
+            Some("/home/nick/loop.webm")
+        );
+        assert!(file_uri_to_path("https://example.invalid/clip.mp4").is_none());
     }
 }
