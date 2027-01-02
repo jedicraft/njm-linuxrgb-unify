@@ -170,10 +170,12 @@ impl World {
     }
 
     pub fn request(&self, request: &DaemonRequest) -> DaemonResponse {
+        self.request_timeout(request, Duration::from_secs(25))
+    }
+
+    pub fn request_timeout(&self, request: &DaemonRequest, timeout: Duration) -> DaemonResponse {
         let mut stream = UnixStream::connect(&self.socket).expect("connect rgb-masterd");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(25)))
-            .unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
         let mut encoded = serde_json::to_string(request).unwrap();
         encoded.push('\n');
         stream.write_all(encoded.as_bytes()).unwrap();

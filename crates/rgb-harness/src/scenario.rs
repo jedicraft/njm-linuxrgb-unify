@@ -59,6 +59,10 @@ pub fn named_scenarios() -> Vec<Scenario> {
             name: "randomized-user-actions",
             run: randomized_user_actions,
         },
+        Scenario {
+            name: "status-during-lcd-transcode",
+            run: status_during_lcd_transcode,
+        },
     ]
 }
 
@@ -380,6 +384,57 @@ fn wait_worker_ready(worker: &LianLiWorker) {
         }
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn status_during_lcd_transcode() {
+    let world = World::boot_with(WorldOptions {
+        transcode: Duration::from_millis(2500),
+        ..WorldOptions::default()
+    });
+    let snapshot = wait_aio(&world);
+    let device = device_id_from(&snapshot);
+    let path = world.media_file("stall.mp4");
+    let socket = world.socket.clone();
+    let patch = patch(
+        &device,
+        json!({"lcd_type": "video", "lcd_path": path.display().to_string()}),
+    );
+    let writer = thread::spawn(move || {
+        let world_socket = socket;
+        let mut stream = std::os::unix::net::UnixStream::connect(&world_socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(25)))
+            .unwrap();
+        let request = DaemonRequest::LianliAioWrite { patch };
+        let mut encoded = serde_json::to_string(&request).unwrap();
+        encoded.push('\n');
+        use std::io::Write;
+        stream.write_all(encoded.as_bytes()).unwrap();
+        let mut reader = std::io::BufReader::new(stream);
+        let mut line = String::new();
+        use std::io::BufRead;
+        reader.read_line(&mut line).unwrap();
+        line
+    });
+    thread::sleep(Duration::from_millis(250));
+    assert!(
+        world.lianli.media_busy() || !writer.is_finished(),
+        "media write finished before the stall check"
+    );
+    let start = Instant::now();
+    let status = world.request_timeout(&DaemonRequest::Status, Duration::from_millis(800));
+    assert!(
+        matches!(status, DaemonResponse::Ok { .. }),
+        "status blocked during LCD transcode: {status:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(800),
+        "status took {:?} while LCD media was preparing",
+        start.elapsed()
+    );
+    let _ = writer.join();
+    world.wait_media_idle();
+    check_invariants(&world).assert_ok();
 }
 
 fn wait_path(worker: &LianLiWorker, path: &str) {

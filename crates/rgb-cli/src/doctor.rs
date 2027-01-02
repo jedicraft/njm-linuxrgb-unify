@@ -27,8 +27,8 @@ struct Finding {
     fix: Option<String>,
 }
 
-pub fn run(socket: Option<PathBuf>) -> i32 {
-    let findings = collect(socket);
+pub fn run(socket: Option<PathBuf>, since: Option<String>, verbose: bool) -> i32 {
+    let findings = collect(socket, since, verbose);
     let mut fails = 0;
     let mut warns = 0;
     for finding in &findings {
@@ -59,7 +59,7 @@ pub fn run(socket: Option<PathBuf>) -> i32 {
     }
 }
 
-fn collect(socket: Option<PathBuf>) -> Vec<Finding> {
+fn collect(socket: Option<PathBuf>, since: Option<String>, verbose: bool) -> Vec<Finding> {
     let mut findings = Vec::new();
     let socket = socket.unwrap_or_else(resolve_socket_path);
     findings.push(check_user_service("rgb-master.service"));
@@ -70,9 +70,9 @@ fn collect(socket: Option<PathBuf>) -> Vec<Finding> {
     findings.extend(check_coolercontrol());
     findings.push(check_openrgb());
     findings.extend(check_devices(&socket));
-    findings.extend(check_g512_holders());
+    findings.extend(check_g512_holders(&socket));
     findings.extend(check_hwmon());
-    findings.extend(check_journals());
+    findings.extend(check_journals(since, verbose));
     findings
 }
 
@@ -245,7 +245,7 @@ fn check_devices(socket: &Path) -> Vec<Finding> {
     findings
 }
 
-fn check_g512_holders() -> Vec<Finding> {
+fn check_g512_holders(socket: &Path) -> Vec<Finding> {
     let keyboards = match find_keyboards() {
         Ok(found) => found,
         Err(err) => {
@@ -263,6 +263,7 @@ fn check_g512_holders() -> Vec<Finding> {
             "plug in the keyboard, then re-run doctor",
         )];
     }
+    let writes_ok = g512_writes_succeed(socket);
     let mut findings = Vec::new();
     for keyboard in keyboards {
         let holders = hidraw_holders(&keyboard.hidraw);
@@ -273,37 +274,60 @@ fn check_g512_holders() -> Vec<Finding> {
             ));
             continue;
         }
-        let labels: Vec<String> = holders
-            .iter()
-            .map(|(pid, name)| format!("{name} (pid {pid})"))
-            .collect();
-        let foreign = holders.iter().any(|(_, name)| {
-            let lower = name.to_ascii_lowercase();
-            lower.contains("openrgb") || lower.contains("wine")
-        });
-        if foreign {
+        let labels: Vec<String> = holders.iter().map(Holder::label).collect();
+        let daemon_holds = holders.iter().any(|holder| holder.kind == HolderKind::RgbMasterd);
+        let wine = holders.iter().any(|holder| holder.kind == HolderKind::Wine);
+        let openrgb = holders.iter().any(|holder| holder.kind == HolderKind::OpenRgb);
+        let detail = format!("{} held by {}", keyboard.hidraw.display(), labels.join(", "));
+        if daemon_holds && writes_ok {
+            findings.push(warn(
+                "G512 hidraw",
+                detail,
+                g512_holder_fix(wine, openrgb, true),
+            ));
+        } else if wine || openrgb || !daemon_holds {
             findings.push(fail(
                 "G512 hidraw",
-                format!(
-                    "{} held by {}",
-                    keyboard.hidraw.display(),
-                    labels.join(", ")
-                ),
-                "quit OpenRGB GUI/Wine holders so rgb-masterd can own the LED interface",
+                detail,
+                g512_holder_fix(wine, openrgb, false),
             ));
         } else {
             findings.push(warn(
                 "G512 hidraw",
-                format!(
-                    "{} held by {}",
-                    keyboard.hidraw.display(),
-                    labels.join(", ")
-                ),
-                "stop the other process if keyboard lighting fights rgb-master",
+                detail,
+                "confirm rgb-masterd can write the keyboard, then re-run doctor",
             ));
         }
     }
     findings
+}
+
+fn g512_writes_succeed(socket: &Path) -> bool {
+    daemon_request(socket, &DaemonRequest::Status)
+        .ok()
+        .and_then(|data| data.get("g512_up").and_then(|v| v.as_bool()))
+        .unwrap_or(false)
+}
+
+fn g512_holder_fix(wine: bool, openrgb: bool, writes_ok: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if openrgb {
+        parts.push(
+            "leave the OpenRGB SDK server running; in OpenRGB 1.0rc2 open Settings → Supported Devices and disable the Logitech G512 RGB and Logitech G512 detectors, then restart that OpenRGB instance so it stops claiming the keyboard"
+                .into(),
+        );
+    }
+    if wine {
+        parts.push("stop the Wine process that has the G512 hidraw node open".into());
+    }
+    if !writes_ok {
+        parts.push("confirm rgb-masterd is running and can write the keyboard".into());
+    }
+    if parts.is_empty() {
+        "another process has the keyboard open; stop it only if lighting fights rgb-master".into()
+    } else {
+        parts.join("; ")
+    }
 }
 
 fn check_hwmon() -> Vec<Finding> {
@@ -333,10 +357,11 @@ fn check_hwmon() -> Vec<Finding> {
     )]
 }
 
-fn check_journals() -> Vec<Finding> {
+fn check_journals(since: Option<String>, verbose: bool) -> Vec<Finding> {
     let mut findings = Vec::new();
-    let user = journal(&["--user", "-u", "rgb-master", "-u", "rgb-master-tray", "-n", "200", "--no-pager"]);
-    let lianli = journal(&["-u", "lianli-daemon-system", "-n", "200", "--no-pager"]);
+    let window = since.or_else(daemon_start_since);
+    let user = journal_unit(true, &["rgb-master", "rgb-master-tray"], window.as_deref());
+    let lianli = journal_unit(false, &["lianli-daemon-system"], window.as_deref());
     if user.is_none() && lianli.is_none() {
         findings.push(warn(
             "journal",
@@ -350,54 +375,159 @@ fn check_journals() -> Vec<Finding> {
         user.unwrap_or_default(),
         lianli.unwrap_or_default()
     );
-    findings.push(flag_if(
+    let scope = window
+        .as_deref()
+        .map(|value| format!("since {value}"))
+        .unwrap_or_else(|| "recent journal".into());
+    findings.push(journal_finding(
         &blob,
         "duplicate media writes",
-        &["applying LCD media", "LCD media write uses"],
-        2,
+        duplicate_media_lines(&blob),
+        1,
         "avoid applying the same LCD file twice; wait for the panel to finish loading",
+        verbose,
+        &scope,
     ));
-    findings.push(flag_if(
+    findings.push(journal_finding(
         &blob,
         "config-reload bursts",
-        &["Config reload triggered", "SetConfig: config persisted"],
+        matching_lines(
+            &blob,
+            &[
+                "Config reload triggered via IPC",
+                "SetConfig: config persisted",
+            ],
+        ),
         3,
         "stop repeated LCD/fan writes until lianli-daemon finishes the current reload",
+        verbose,
+        &scope,
     ));
-    findings.push(flag_if(
+    findings.push(journal_finding(
         &blob,
         "IPC errors",
-        &["IPC client error", "lianli-aio-write failed", "guard mismatch", "empty IPC response"],
+        matching_lines(
+            &blob,
+            &[
+                "IPC client error",
+                "lianli-aio-write failed",
+                "guard mismatch",
+                "empty IPC response",
+            ],
+        ),
         1,
         "restart rgb-master.service and lianli-daemon-system.service, then re-run doctor",
+        verbose,
+        &scope,
     ));
-    findings.push(flag_if(
+    findings.push(journal_finding(
         &blob,
         "tray registration",
-        &["tray registration failed", "StatusNotifier", "failed to register tray"],
+        matching_lines(
+            &blob,
+            &["tray unavailable", "tray runtime failed", "tray registration failed"],
+        ),
         1,
         "restart rgb-master-tray.service after the graphical session is up",
+        verbose,
+        &scope,
     ));
     findings
 }
 
-fn flag_if(blob: &str, check: &str, needles: &[&str], threshold: usize, fix: &str) -> Finding {
-    let count = blob
-        .lines()
-        .filter(|line| needles.iter().any(|needle| line.contains(needle)))
-        .count();
-    if count >= threshold {
+fn journal_finding(
+    _blob: &str,
+    check: &str,
+    lines: Vec<String>,
+    threshold: usize,
+    fix: &str,
+    verbose: bool,
+    scope: &str,
+) -> Finding {
+    if verbose {
+        for line in &lines {
+            println!("      {line}");
+        }
+    }
+    if lines.len() >= threshold {
         warn(
             check,
-            format!("{count} matching journal line(s)"),
+            format!("{} matching journal line(s) {scope}", lines.len()),
             fix,
         )
     } else {
-        pass(check, "no recent red flags")
+        pass(check, format!("no red flags {scope}"))
     }
 }
 
-fn hidraw_holders(hidraw: &Path) -> Vec<(u32, String)> {
+fn matching_lines(blob: &str, needles: &[&str]) -> Vec<String> {
+    blob.lines()
+        .filter(|line| needles.iter().any(|needle| line.contains(needle)))
+        .map(str::to_string)
+        .collect()
+}
+
+fn duplicate_media_lines(blob: &str) -> Vec<String> {
+    let mut last: Option<String> = None;
+    let mut hits = Vec::new();
+    for line in blob.lines() {
+        let Some(path) = applied_media_path(line) else {
+            continue;
+        };
+        if last.as_deref() == Some(path.as_str()) {
+            hits.push(line.to_string());
+        }
+        last = Some(path);
+    }
+    hits
+}
+
+fn applied_media_path(line: &str) -> Option<String> {
+    if !(line.contains("lianli-aio-write applied") || line.contains("applying LCD media")) {
+        return None;
+    }
+    if let Some(rest) = line.split("path=").nth(1) {
+        let path = rest.split_whitespace().next().unwrap_or("").trim_matches('"');
+        if !path.is_empty() && path != "None" {
+            return Some(path.to_string());
+        }
+    }
+    Some(line.to_string())
+}
+
+fn daemon_start_since() -> Option<String> {
+    systemctl(&[
+        "--user",
+        "show",
+        "rgb-master.service",
+        "-p",
+        "ActiveEnterTimestamp",
+        "--value",
+    ])
+    .filter(|value| !value.is_empty() && value != "n/a")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HolderKind {
+    RgbMasterd,
+    OpenRgb,
+    Wine,
+    Other,
+}
+
+struct Holder {
+    pid: u32,
+    kind: HolderKind,
+    label: String,
+}
+
+impl Holder {
+    fn label(&self) -> String {
+        format!("{} (pid {})", self.label, self.pid)
+    }
+}
+
+fn hidraw_holders(hidraw: &Path) -> Vec<Holder> {
     let want = fs::canonicalize(hidraw).unwrap_or_else(|_| hidraw.to_path_buf());
     let self_pid = std::process::id();
     let Ok(proc) = fs::read_dir("/proc") else {
@@ -425,14 +555,44 @@ fn hidraw_holders(hidraw: &Path) -> Vec<(u32, String)> {
             }
         }
         if holds {
-            let name = fs::read_to_string(entry.path().join("comm"))
-                .unwrap_or_else(|_| "unknown".into())
-                .trim()
-                .to_string();
-            holders.push((pid, name));
+            holders.push(classify_holder(pid));
         }
     }
     holders
+}
+
+fn classify_holder(pid: u32) -> Holder {
+    let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+        .unwrap_or_else(|_| "unknown".into())
+        .trim()
+        .to_string();
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline"))
+        .ok()
+        .map(|raw| String::from_utf8_lossy(&raw).replace('\0', " "))
+        .unwrap_or_default();
+    let exe = fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    let hay = format!("{comm} {cmdline} {exe}").to_ascii_lowercase();
+    let (kind, label) = if hay.contains("rgb-masterd") {
+        (HolderKind::RgbMasterd, "rgb-masterd".into())
+    } else if hay.contains("winedevice")
+        || hay.contains("wine64")
+        || hay.contains("wineserver")
+        || comm.eq_ignore_ascii_case("wine")
+        || hay.contains("/wine")
+    {
+        (HolderKind::Wine, "Wine".into())
+    } else if hay.contains("openrgb")
+        || hay.contains("apprun.wrapped")
+        || hay.contains(".mount_openrg")
+    {
+        (HolderKind::OpenRgb, "OpenRGB AppImage/SDK server".into())
+    } else {
+        (HolderKind::Other, comm)
+    };
+    Holder { pid, kind, label }
 }
 
 fn daemon_request(socket: &Path, request: &DaemonRequest) -> Result<Value, String> {
@@ -501,12 +661,30 @@ fn systemctl(args: &[&str]) -> Option<String> {
     }
 }
 
-fn journal(args: &[&str]) -> Option<String> {
+fn journal_unit(user: bool, units: &[&str], since: Option<&str>) -> Option<String> {
     if let Ok(path) = std::env::var("RGB_MASTER_JOURNAL_FILE") {
         return fs::read_to_string(path).ok();
     }
+    let mut args = Vec::new();
+    if user {
+        args.push("--user".to_string());
+    }
+    for unit in units {
+        args.push("-u".into());
+        args.push((*unit).to_string());
+    }
+    args.push("--no-pager".into());
+    args.push("-o".into());
+    args.push("short-iso".into());
+    if let Some(since) = since {
+        args.push("--since".into());
+        args.push(since.to_string());
+    } else {
+        args.push("-n".into());
+        args.push("200".into());
+    }
     let output = Command::new("journalctl")
-        .args(args)
+        .args(&args)
         .stdin(Stdio::null())
         .output()
         .ok()?;
@@ -537,5 +715,30 @@ fn fail(check: impl Into<String>, detail: impl Into<String>, fix: impl Into<Stri
         check: check.into(),
         detail: detail.into(),
         fix: Some(fix.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_media_requires_the_same_path_twice() {
+        let blob = "\
+lianli-aio-write applied path=Some(\"/media/one.mp4\")
+lianli-aio-write applied path=Some(\"/media/two.mp4\")
+";
+        assert!(duplicate_media_lines(blob).is_empty());
+        let repeated = "\
+lianli-aio-write applied path=Some(\"/media/one.mp4\")
+lianli-aio-write applied path=Some(\"/media/one.mp4\")
+";
+        assert_eq!(duplicate_media_lines(repeated).len(), 1);
+    }
+
+    #[test]
+    fn tray_pattern_ignores_statusnotifier_docs() {
+        let blob = "tray uses StatusNotifierItem through ksni\n";
+        assert!(matching_lines(blob, &["tray unavailable", "tray runtime failed"]).is_empty());
     }
 }

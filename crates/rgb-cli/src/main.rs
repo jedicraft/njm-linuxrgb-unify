@@ -87,7 +87,14 @@ enum CommandKind {
         seconds: u64,
     },
     /// Read-only health check. Never writes files, tokens, or services.
-    Doctor,
+    Doctor {
+        /// Journal window. Defaults to the current rgb-masterd start.
+        #[arg(long)]
+        since: Option<String>,
+        /// Print matching journal lines with timestamps.
+        #[arg(short, long)]
+        verbose: bool,
+    },
 }
 
 #[tokio::main]
@@ -107,8 +114,8 @@ async fn main() -> anyhow::Result<()> {
     if let CommandKind::KeyboardTest { seconds } = args.command {
         return run_keyboard_test(socket, seconds).await;
     }
-    if matches!(args.command, CommandKind::Doctor) {
-        std::process::exit(doctor::run(args.socket.clone()));
+    if let CommandKind::Doctor { since, verbose } = args.command {
+        std::process::exit(doctor::run(args.socket.clone(), since, verbose));
     }
     let request = match args.command {
         CommandKind::Status => DaemonRequest::Status,
@@ -133,7 +140,9 @@ async fn main() -> anyhow::Result<()> {
         }
         CommandKind::Reload => DaemonRequest::Reload,
         CommandKind::Hotplug => DaemonRequest::Hotplug,
-        CommandKind::Smoke { .. } | CommandKind::KeyboardTest { .. } | CommandKind::Doctor => {
+        CommandKind::Smoke { .. }
+        | CommandKind::KeyboardTest { .. }
+        | CommandKind::Doctor { .. } => {
             unreachable!()
         }
     };

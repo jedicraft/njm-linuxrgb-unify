@@ -66,7 +66,7 @@ cargo run -p rgb-ui -- --socket /tmp/rgb-master.sock --window
 
 CLI commands: `status`, `devices`, `apply <profile>`, `set-color <device> <#RRGGBB>`, `import-lianli`, `import-openrgb`, `reload`, `smoke`, `doctor`.
 
-`rgb-master doctor` is read-only. It checks the user lighting services and socket, `lianli-daemon-system`, CoolerControl reachability and token, the OpenRGB SDK server, detected devices, processes holding the G512 hidraw node, nct6798 hwmon, and recent journal red flags. Each line is pass, warn, or fail, with a one-line fix.
+`rgb-master doctor` is read-only. It checks the user lighting services and socket, `lianli-daemon-system`, CoolerControl reachability and token, the OpenRGB SDK server, detected devices, processes holding the G512 hidraw node, nct6798 hwmon, and journal red flags since the current rgb-masterd start. `--since` widens that window. `-v` prints the matching journal lines. Each line is pass, warn, or fail, with a one-line fix. If OpenRGB still claims the G512, disable the `Logitech G512 RGB` and `Logitech G512` detectors in OpenRGB 1.0rc2 Settings → Supported Devices; leave the OpenRGB SDK server running.
 
 The UI polls `state` on the control socket. Live color and mode changes apply immediately and, after a short settle, persist to the active profile. **Save profile** writes a new named TOML under the daemon profile directory.
 

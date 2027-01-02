@@ -3,7 +3,7 @@ use std::process::Command;
 #[test]
 fn doctor_is_read_only_and_prints_pass_warn_fail() {
     let output = Command::new(env!("CARGO_BIN_EXE_rgb-master"))
-        .arg("doctor")
+        .args(["doctor", "-v", "--since", "yesterday"])
         .env("RGB_MASTER_DISABLE_KEYRING", "1")
         .output()
         .expect("run doctor");
