@@ -42,6 +42,15 @@ struct Args {
     /// Open the Cooling tab.
     #[arg(long, default_value_t = false)]
     cooling: bool,
+    /// Screenshot view: dashboard, lighting, device, cooling, or curve.
+    #[arg(long)]
+    screenshot_view: Option<String>,
+    /// Screenshot window size as WIDTHxHEIGHT, for example 1024x740.
+    #[arg(long)]
+    screenshot_size: Option<String>,
+    /// Load fixture lighting and cooling data. Used for layout checks.
+    #[arg(long, default_value_t = false, hide = true)]
+    demo: bool,
     /// Internal: this `--window` was spawned by the tray and must not delegate back.
     #[arg(long, default_value_t = false, hide = true)]
     from_tray: bool,
@@ -76,10 +85,29 @@ fn main() -> eframe::Result<()> {
             args.screenshot_menu,
             args.cooling,
             RaiseRequest::new(),
+            args.screenshot_view,
+            args.screenshot_size,
         );
     }
 
     if args.window {
+        if args.demo {
+            return run_window(
+                Client::new(socket),
+                None,
+                None,
+                args.cooling,
+                RaiseRequest::new(),
+                args.screenshot_view.or_else(|| {
+                    Some(if args.cooling {
+                        "cooling".into()
+                    } else {
+                        "dashboard".into()
+                    })
+                }),
+                args.screenshot_size,
+            );
+        }
         if args.from_tray {
             return run_window_process(socket, args.cooling);
         }
@@ -136,7 +164,7 @@ fn run_window_process(socket: PathBuf, cooling: bool) -> eframe::Result<()> {
         }
     };
     tracing::info!("control window open");
-    let result = run_window(Client::new(socket), None, None, cooling, raise);
+    let result = run_window(Client::new(socket), None, None, cooling, raise, None, None);
     tracing::info!("control window close");
     result
 }
@@ -234,7 +262,10 @@ fn raise_or_replace_existing(token: Option<String>, cooling: bool) -> bool {
             false
         }
         ExistingWindowDecision::ReplaceDifferentBinary => {
-            tracing::warn!(pid, "control window is a different or replaced binary; replacing holder");
+            tracing::warn!(
+                pid,
+                "control window is a different or replaced binary; replacing holder"
+            );
             replace_window_holder(pid);
             false
         }
@@ -247,7 +278,11 @@ fn reap_unusable_window() {
     };
     if let Some((pid, decision)) = inspect_window_holder(&current) {
         if decision != ExistingWindowDecision::Raise {
-            tracing::warn!(pid, ?decision, "reaping leftover control window at tray start");
+            tracing::warn!(
+                pid,
+                ?decision,
+                "reaping leftover control window at tray start"
+            );
             replace_window_holder(pid);
         }
     }
@@ -260,9 +295,7 @@ fn spawn_window_child(
 ) -> std::io::Result<Child> {
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
-    command
-        .arg("--window")
-        .arg("--from-tray");
+    command.arg("--window").arg("--from-tray");
     if cooling {
         command.arg("--cooling");
     }
@@ -334,12 +367,19 @@ fn install_stop_handler() {
     }
 }
 
+fn parse_screenshot_size(value: &str) -> Option<[f32; 2]> {
+    let (width, height) = value.split_once('x')?;
+    Some([width.parse().ok()?, height.parse().ok()?])
+}
+
 fn run_window(
     client: Client,
     screenshot_window: Option<PathBuf>,
     screenshot_menu: Option<PathBuf>,
     cooling: bool,
     raise: RaiseRequest,
+    screenshot_view: Option<String>,
+    screenshot_size: Option<String>,
 ) -> eframe::Result<()> {
     let (icon_w, icon_h, icon_rgba) = crate::icon::rgba_icon_sized(64);
     let icon = egui::IconData {
@@ -347,9 +387,10 @@ fn run_window(
         width: icon_w as u32,
         height: icon_h as u32,
     };
+    let screenshot_dims = screenshot_size.as_deref().and_then(parse_screenshot_size);
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1180.0, 780.0])
-        .with_min_inner_size([960.0, 640.0])
+        .with_inner_size(screenshot_dims.unwrap_or([1280.0, 860.0]))
+        .with_min_inner_size([700.0, 560.0])
         .with_title("rgb-master")
         .with_app_id(APP_ID)
         .with_visible(true)
@@ -367,26 +408,54 @@ fn run_window(
                 height: icon_h as u32,
             });
     }
+    // Fifo avoids Mailbox and vendor modes such as FIFO_LATEST_READY (1000361000),
+    // which wgpu 24 logs as unrecognized on some NVIDIA Wayland stacks.
+    let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+        present_mode: eframe::wgpu::PresentMode::Fifo,
+        ..Default::default()
+    };
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options,
         run_and_return: true,
         ..Default::default()
     };
     eframe::run_native(
         APP_ID,
         options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            rgb_ui::theme::apply(&cc.egui_ctx);
+            let parsed_view = screenshot_view
+                .as_deref()
+                .and_then(app::ScreenshotView::parse);
+            let tab = if cooling
+                || matches!(
+                    parsed_view,
+                    Some(
+                        app::ScreenshotView::Cooling
+                            | app::ScreenshotView::Curve
+                            | app::ScreenshotView::Identify
+                    )
+                ) {
+                app::AppTab::Cooling
+            } else if matches!(parsed_view, Some(app::ScreenshotView::Temperatures)) {
+                app::AppTab::Temperatures
+            } else if matches!(
+                parsed_view,
+                Some(app::ScreenshotView::Lighting | app::ScreenshotView::Device)
+            ) {
+                app::AppTab::Lighting
+            } else {
+                app::AppTab::Dashboard
+            };
             Ok(Box::new(MasterApp::new(
                 client,
                 screenshot_window,
                 screenshot_menu,
-                if cooling {
-                    app::AppTab::Cooling
-                } else {
-                    app::AppTab::Lighting
-                },
+                tab,
                 raise,
+                parsed_view,
             )))
         }),
     )

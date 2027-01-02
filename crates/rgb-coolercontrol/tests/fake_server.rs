@@ -139,9 +139,11 @@ fn handle(stream: &mut std::net::TcpStream, state: &Arc<Mutex<FakeState>>) -> st
     }
     body.truncate(content_length);
 
-    let (status, extra_headers, response_body) =
-        route(&method, &path, &headers, &body, state);
-    let mut response = format!("HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n", response_body.len());
+    let (status, extra_headers, response_body) = route(&method, &path, &headers, &body, state);
+    let mut response = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n",
+        response_body.len()
+    );
     for (name, value) in extra_headers {
         response.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -235,7 +237,11 @@ fn route(
             let profile: Profile = serde_json::from_slice(body).unwrap();
             let mut guard = state.lock().unwrap();
             guard.writes.push(format!("update-profile:{}", profile.uid));
-            if let Some(existing) = guard.profiles.iter_mut().find(|item| item.uid == profile.uid) {
+            if let Some(existing) = guard
+                .profiles
+                .iter_mut()
+                .find(|item| item.uid == profile.uid)
+            {
                 *existing = profile;
             }
             (200, vec![], Vec::new())
@@ -328,7 +334,9 @@ fn route_device(
         match action {
             "manual" => {
                 let request: SettingManualRequest = serde_json::from_slice(body).unwrap();
-                guard.writes.push(format!("manual:{channel}:{}", request.speed_fixed));
+                guard
+                    .writes
+                    .push(format!("manual:{channel}:{}", request.speed_fixed));
                 guard.settings.insert(
                     (uid.into(), channel.into()),
                     ChannelSetting {
@@ -398,6 +406,9 @@ fn devices_payload() -> Value {
                         "fan7": {
                             "label": "Fan 7",
                             "speed_options": { "fixed_enabled": true, "min_duty": 0, "max_duty": 100 }
+                        },
+                        "fan8": {
+                            "label": "Spare header"
                         }
                     },
                     "temps": {},
@@ -433,7 +444,8 @@ fn status_payload() -> Value {
                     "temps": [],
                     "channels": [
                         { "name": "fan1", "rpm": 980, "duty": 40.0 },
-                        { "name": "fan7", "rpm": 2100, "duty": 100.0 }
+                        { "name": "fan7", "rpm": 2100, "duty": 100.0 },
+                        { "name": "fan8", "rpm": 0, "duty": 0.0 }
                     ]
                 }]
             }
@@ -528,7 +540,10 @@ fn bearer_token_reads_devices_and_status() {
     let devices = client.devices().unwrap();
     assert_eq!(devices.devices.len(), 2);
     let status = client.status().unwrap();
-    assert_eq!(status.devices[1].status_history[0].channels[1].rpm, Some(2100));
+    assert_eq!(
+        status.devices[1].status_history[0].channels[1].rpm,
+        Some(2100)
+    );
 }
 
 #[test]
@@ -538,7 +553,9 @@ fn settings_writes_manual_profile_and_reset() {
     client.login("changed-password").unwrap();
     client.set_token(client.create_write_token().unwrap().token);
     client.set_manual("dev-hwmon", "fan7", 100).unwrap();
-    client.set_profile("dev-hwmon", "fan1", "user-quiet").unwrap();
+    client
+        .set_profile("dev-hwmon", "fan1", "user-quiet")
+        .unwrap();
     client.reset_channel("dev-hwmon", "fan1").unwrap();
     let writes = server.state.lock().unwrap().writes.clone();
     assert!(writes.iter().any(|item| item == "manual:fan7:100"));
@@ -567,7 +584,9 @@ fn profile_upsert_creates_then_updates_without_clobbering_user_profiles() {
     updated.speed_profile = Some(vec![(40.0, 35), (80.0, 95)]);
     client.upsert_owned_profile(&updated).unwrap();
     let profiles = client.profiles().unwrap();
-    assert!(profiles.iter().any(|item| item.uid == "user-quiet" && item.name == "Quiet"));
+    assert!(profiles
+        .iter()
+        .any(|item| item.uid == "user-quiet" && item.name == "Quiet"));
     let owned = profiles.iter().find(|item| item.uid == "owned-1").unwrap();
     assert_eq!(owned.speed_profile.as_ref().unwrap()[0], (40.0, 35));
     let writes = server.state.lock().unwrap().writes.clone();
@@ -585,11 +604,20 @@ fn session_mints_token_and_reprompts_after_401() {
             ..CoolingConfig::default()
         };
         let mut session = CoolingSession::from_config(config);
-        assert!(matches!(session.probe(), SessionPhase::NeedsPassword { .. }));
+        assert!(matches!(
+            session.probe(),
+            SessionPhase::NeedsPassword { .. }
+        ));
         session.login_and_mint("changed-password").unwrap();
         assert_eq!(session.phase(), &SessionPhase::Ready);
         let snapshot = session.snapshot().unwrap();
-        assert!(snapshot.channels.iter().any(|channel| channel.channel == "fan7"));
+        assert!(snapshot
+            .channels
+            .iter()
+            .any(|channel| channel.channel == "fan7"));
+        assert!(snapshot.channels.iter().any(|channel| {
+            channel.channel == "fan8" && channel.rpm == Some(0) && !channel.controllable
+        }));
         assert!(snapshot.temps.iter().any(|temp| temp.name == "Tctl"));
 
         session
@@ -606,13 +634,18 @@ fn session_mints_token_and_reprompts_after_401() {
             )
             .unwrap();
         let profiles = server.state.lock().unwrap().profiles.clone();
-        assert!(profiles.iter().any(|item| item.name.starts_with(PROFILE_NAME_PREFIX)));
+        assert!(profiles
+            .iter()
+            .any(|item| item.name.starts_with(PROFILE_NAME_PREFIX)));
         assert!(profiles.iter().any(|item| item.uid == "user-quiet"));
 
         server.state.lock().unwrap().revoked = true;
         let err = session.snapshot().unwrap_err();
         assert!(err.is_unauthorized());
-        assert!(matches!(session.phase(), SessionPhase::NeedsPassword { .. }));
+        assert!(matches!(
+            session.phase(),
+            SessionPhase::NeedsPassword { .. }
+        ));
     });
 }
 
@@ -637,7 +670,9 @@ fn token_file_fallback_uses_mode_0600() {
     with_isolated_config(|| {
         rgb_coolercontrol::store_token("cc_file-token").unwrap();
         let path = rgb_coolercontrol::token_file_path();
-        let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions());
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&path).unwrap().permissions(),
+        );
         assert_eq!(mode & 0o777, 0o600);
         let loaded = rgb_coolercontrol::load_token().unwrap().unwrap();
         assert_eq!(loaded.0, "cc_file-token");
