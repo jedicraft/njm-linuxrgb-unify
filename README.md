@@ -64,7 +64,9 @@ cargo run -p rgb-cli -- --socket /tmp/rgb-master.sock status
 cargo run -p rgb-ui -- --socket /tmp/rgb-master.sock --window
 ```
 
-CLI commands: `status`, `devices`, `apply <profile>`, `set-color <device> <#RRGGBB>`, `import-lianli`, `import-openrgb`, `reload`, `smoke`.
+CLI commands: `status`, `devices`, `apply <profile>`, `set-color <device> <#RRGGBB>`, `import-lianli`, `import-openrgb`, `reload`, `smoke`, `doctor`.
+
+`rgb-master doctor` is read-only. It checks the user lighting services and socket, `lianli-daemon-system`, CoolerControl reachability and token, the OpenRGB SDK server, detected devices, processes holding the G512 hidraw node, nct6798 hwmon, and recent journal red flags. Each line is pass, warn, or fail, with a one-line fix.
 
 The UI polls `state` on the control socket. Live color and mode changes apply immediately and, after a short settle, persist to the active profile. **Save profile** writes a new named TOML under the daemon profile directory.
 
@@ -171,3 +173,4 @@ Workspace tests cover:
 - UI client driving `rgb-masterd` against a mock OpenRGB dummy device
 - Echo-press live state persisting across a daemon restart
 - Tray stays with the lighting service; window close does not stop the tray
+- Hardware-free integration scenarios against fake lianli-daemon, CoolerControl, OpenRGB, hidraw, and hwmon

@@ -12,6 +12,10 @@ path = "src/main.rs"
 
 [dependencies]
 rgb-core = { workspace = true }
+rgb-coolercontrol = { workspace = true }
+rgb-g512 = { workspace = true }
+rgb-lianli = { workspace = true }
+rgb-openrgb = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }

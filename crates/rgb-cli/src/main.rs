@@ -1,3 +1,5 @@
+mod doctor;
+
 use clap::{Parser, Subcommand};
 use rgb_core::ipc::{resolve_socket_path, DaemonRequest, DaemonResponse};
 use std::path::PathBuf;
@@ -84,6 +86,8 @@ enum CommandKind {
         #[arg(long, default_value_t = 10)]
         seconds: u64,
     },
+    /// Read-only health check. Never writes files, tokens, or services.
+    Doctor,
 }
 
 #[tokio::main]
@@ -102,6 +106,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if let CommandKind::KeyboardTest { seconds } = args.command {
         return run_keyboard_test(socket, seconds).await;
+    }
+    if matches!(args.command, CommandKind::Doctor) {
+        std::process::exit(doctor::run(args.socket.clone()));
     }
     let request = match args.command {
         CommandKind::Status => DaemonRequest::Status,
@@ -126,7 +133,9 @@ async fn main() -> anyhow::Result<()> {
         }
         CommandKind::Reload => DaemonRequest::Reload,
         CommandKind::Hotplug => DaemonRequest::Hotplug,
-        CommandKind::Smoke { .. } | CommandKind::KeyboardTest { .. } => unreachable!(),
+        CommandKind::Smoke { .. } | CommandKind::KeyboardTest { .. } | CommandKind::Doctor => {
+            unreachable!()
+        }
     };
     let response = send(&socket, &request).await?;
     match response {
