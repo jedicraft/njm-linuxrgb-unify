@@ -9,6 +9,7 @@ pub mod instance;
 pub mod lifecycle;
 pub mod lighting;
 pub mod model;
+pub mod temperatures;
 pub mod theme;
 pub mod widgets;
 pub mod window_ipc;
@@ -31,6 +32,7 @@ pub use lifecycle::{
 };
 pub use lighting::{draw_lighting, LightingUi};
 pub use model::{DeviceView, UiModel};
+pub use temperatures::draw_temperatures;
 pub use window_ipc::{
     decide_existing_window, inspect_window_holder, raise_running_window, raise_running_window_tab,
     replace_window_holder, request_tray_open, request_tray_open_tab, ControlServer,

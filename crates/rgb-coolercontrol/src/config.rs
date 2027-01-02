@@ -19,6 +19,9 @@ pub struct CoolingConfig {
     /// rgb-master Graph profile UIDs keyed by `{device_uid}/{channel}`.
     #[serde(default)]
     pub channel_profiles: BTreeMap<String, String>,
+    /// Channels the user marked as the pump, keyed by `{device_uid}/{channel}`.
+    #[serde(default)]
+    pub channel_pumps: BTreeMap<String, bool>,
 }
 
 fn default_host() -> String {
@@ -35,6 +38,7 @@ impl Default for CoolingConfig {
             port: default_port(),
             channel_names: BTreeMap::new(),
             channel_profiles: BTreeMap::new(),
+            channel_pumps: BTreeMap::new(),
         }
     }
 }
@@ -101,6 +105,22 @@ impl CoolingConfig {
     pub fn set_profile_uid(&mut self, device_uid: &str, channel: &str, uid: &str) {
         self.channel_profiles
             .insert(channel_key(device_uid, channel), uid.to_string());
+    }
+
+    pub fn is_pump(&self, device_uid: &str, channel: &str) -> bool {
+        self.channel_pumps
+            .get(&channel_key(device_uid, channel))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub fn set_pump(&mut self, device_uid: &str, channel: &str, pump: bool) {
+        let key = channel_key(device_uid, channel);
+        if pump {
+            self.channel_pumps.insert(key, true);
+        } else {
+            self.channel_pumps.remove(&key);
+        }
     }
 }
 

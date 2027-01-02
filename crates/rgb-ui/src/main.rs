@@ -432,9 +432,15 @@ fn run_window(
             let tab = if cooling
                 || matches!(
                     parsed_view,
-                    Some(app::ScreenshotView::Cooling | app::ScreenshotView::Curve)
+                    Some(
+                        app::ScreenshotView::Cooling
+                            | app::ScreenshotView::Curve
+                            | app::ScreenshotView::Identify
+                    )
                 ) {
                 app::AppTab::Cooling
+            } else if matches!(parsed_view, Some(app::ScreenshotView::Temperatures)) {
+                app::AppTab::Temperatures
             } else if matches!(
                 parsed_view,
                 Some(app::ScreenshotView::Lighting | app::ScreenshotView::Device)

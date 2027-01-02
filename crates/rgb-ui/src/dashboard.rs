@@ -81,7 +81,7 @@ fn draw_lighting_summary(ui: &mut egui::Ui, model: &UiModel) {
 
 fn draw_cooling_summary(ui: &mut egui::Ui, cooling: &CoolingView) {
     theme::panel_frame().show(ui, |ui| {
-        widgets::section_title(ui, "Cooling");
+        widgets::section_title(ui, "Fans");
         match &cooling.phase {
             SessionPhase::Ready => {
                 if let Some(snapshot) = &cooling.snapshot {
@@ -141,7 +141,7 @@ fn draw_cooling_summary(ui: &mut egui::Ui, cooling: &CoolingView) {
                 }
             }
             SessionPhase::NeedsPassword { .. } => {
-                widgets::muted(ui, "CoolerControl needs the password on the Cooling tab.");
+                widgets::muted(ui, "CoolerControl needs the password on the Fans tab.");
             }
             SessionPhase::Unavailable { reason } => {
                 ui.colored_label(theme::WARN, reason);

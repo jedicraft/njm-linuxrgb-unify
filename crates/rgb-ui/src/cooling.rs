@@ -28,6 +28,19 @@ pub struct CoolingView {
     pub pending_pump: Option<PendingPumpApply>,
     pub demo: bool,
     pub focus_curve: bool,
+    pub identify: Option<IdentifyState>,
+    pub identify_caution_pending: bool,
+    pub identify_caution_seen: bool,
+    pub rpm_history: std::collections::BTreeMap<String, Vec<u32>>,
+    pub duty_history: std::collections::BTreeMap<String, Vec<f64>>,
+    pub temp_history: std::collections::BTreeMap<String, Vec<f64>>,
+    pub scroll_to_editor: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct IdentifyState {
+    pub key: String,
+    pub remaining_s: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +78,13 @@ impl Default for CoolingView {
             pending_pump: None,
             demo: false,
             focus_curve: false,
+            identify: None,
+            identify_caution_pending: false,
+            identify_caution_seen: false,
+            rpm_history: std::collections::BTreeMap::new(),
+            duty_history: std::collections::BTreeMap::new(),
+            temp_history: std::collections::BTreeMap::new(),
+            scroll_to_editor: false,
         }
     }
 }
@@ -80,6 +100,15 @@ enum CoolingCommand {
         device_uid: String,
         channel: String,
         name: String,
+    },
+    MarkPump {
+        device_uid: String,
+        channel: String,
+        pump: bool,
+    },
+    Identify {
+        device_uid: String,
+        channel: String,
     },
 }
 
@@ -130,6 +159,37 @@ impl CoolingWorker {
                         if let Err(err) = session.save_friendly_name(&device_uid, &channel, &name) {
                             worker_snapshot.lock().unwrap().error = Some(err.to_string());
                         }
+                    }
+                    Ok(CoolingCommand::MarkPump {
+                        device_uid,
+                        channel,
+                        pump,
+                    }) => {
+                        if let Err(err) = session.save_pump_mark(&device_uid, &channel, pump) {
+                            worker_snapshot.lock().unwrap().error = Some(err.to_string());
+                        }
+                    }
+                    Ok(CoolingCommand::Identify {
+                        device_uid,
+                        channel,
+                    }) => {
+                        let tick_snapshot = worker_snapshot.clone();
+                        let key = format!("{device_uid}/{channel}");
+                        if let Err(err) = rgb_coolercontrol::run_identify(
+                            &mut session,
+                            &device_uid,
+                            &channel,
+                            rgb_coolercontrol::IDENTIFY_HOLD,
+                            |left| {
+                                tick_snapshot.lock().unwrap().identify = Some(IdentifyState {
+                                    key: key.clone(),
+                                    remaining_s: left,
+                                });
+                            },
+                        ) {
+                            worker_snapshot.lock().unwrap().error = Some(err.to_string());
+                        }
+                        worker_snapshot.lock().unwrap().identify = None;
                     }
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -185,6 +245,21 @@ impl CoolingWorker {
             name,
         });
     }
+
+    pub fn mark_pump(&self, device_uid: String, channel: String, pump: bool) {
+        let _ = self.tx.send(CoolingCommand::MarkPump {
+            device_uid,
+            channel,
+            pump,
+        });
+    }
+
+    pub fn identify(&self, device_uid: String, channel: String) {
+        let _ = self.tx.send(CoolingCommand::Identify {
+            device_uid,
+            channel,
+        });
+    }
 }
 
 pub fn channel_key(channel: &ChannelLive) -> String {
@@ -192,12 +267,7 @@ pub fn channel_key(channel: &ChannelLive) -> String {
 }
 
 pub fn is_pump(channel: &ChannelLive) -> bool {
-    let hay = format!(
-        "{} {} {}",
-        channel.label, channel.channel, channel.device_name
-    )
-    .to_ascii_lowercase();
-    hay.contains("pump")
+    channel.pump
 }
 
 pub fn live_mode(channel: &ChannelLive) -> ModeDraft {
@@ -218,9 +288,9 @@ pub fn live_mode(channel: &ChannelLive) -> ModeDraft {
 
 pub fn mode_label(mode: ModeDraft) -> &'static str {
     match mode {
-        ModeDraft::Bios => "BIOS / unmanaged",
-        ModeDraft::Fixed => "Fixed",
-        ModeDraft::Curve => "Curve",
+        ModeDraft::Bios => "Automatic (BIOS)",
+        ModeDraft::Fixed => "Set speed (%)",
+        ModeDraft::Curve => "Follow temperature",
     }
 }
 
@@ -346,6 +416,7 @@ pub fn draw_cooling(ui: &mut egui::Ui, worker: &CoolingWorker, view: &mut Coolin
         let latest = worker.view();
         view.phase = latest.phase;
         view.snapshot = latest.snapshot;
+        view.identify = latest.identify;
         if latest.error.is_some() {
             view.error = latest.error;
         }
@@ -353,11 +424,18 @@ pub fn draw_cooling(ui: &mut egui::Ui, worker: &CoolingWorker, view: &mut Coolin
             view.password.clear();
         }
     }
+    if let Some(snapshot) = view.snapshot.clone() {
+        record_history(view, &snapshot);
+    }
 
-    widgets::section_title(ui, "Cooling");
+    ui.horizontal(|ui| {
+        widgets::section_title(ui, "Fans");
+        ui.label(RichText::new("i").color(MUTED))
+            .on_hover_text("CoolerControl is the only process that drives fan hardware. rgb-master never writes PWM.");
+    });
     widgets::muted(
         ui,
-        "CoolerControl remains the only process that drives fan hardware. rgb-master never writes PWM.",
+        "The percentage is fan power. The RPM shown is the result.",
     );
     ui.add_space(theme::SPACE_SM);
 
@@ -450,6 +528,12 @@ pub fn draw_cooling(ui: &mut egui::Ui, worker: &CoolingWorker, view: &mut Coolin
 
     draw_bulk_bar(ui, worker, view, &snapshot);
     ui.add_space(theme::SPACE_SM);
+    if view.identify_caution_pending {
+        ui.colored_label(
+            WARN,
+            "Identify spins this fan up for a few seconds so you can hear or see which header it is.",
+        );
+    }
     if let Some(channel) = snapshot.channels.get(view.selected) {
         draw_channel_editor(ui, worker, view, &snapshot, channel);
         ui.add_space(theme::SPACE_SM);
@@ -458,58 +542,68 @@ pub fn draw_cooling(ui: &mut egui::Ui, worker: &CoolingWorker, view: &mut Coolin
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            draw_channel_cards(ui, view, &snapshot);
-            ui.add_space(theme::SPACE_MD);
-            draw_temps(ui, &snapshot);
+            draw_channel_cards(ui, worker, view, &snapshot);
         });
 
     draw_pump_confirm(ui, worker, view);
+    draw_identify_caution(ui, worker, view);
 }
 
-fn draw_temps(ui: &mut egui::Ui, snapshot: &CoolingSnapshot) {
-    theme::panel_frame().show(ui, |ui| {
-        widgets::section_title(ui, "Temperatures");
-        if snapshot.temps.is_empty() {
-            widgets::muted(ui, "No temperatures reported.");
-            return;
-        }
-        ui.horizontal_wrapped(|ui| {
-            for (kind, temp) in featured_temps(&snapshot.temps) {
-                let title = match kind {
-                    FeaturedTemp::Cpu => "CPU",
-                    FeaturedTemp::Gpu => "GPU",
-                    FeaturedTemp::Liquid => "AIO liquid",
-                    FeaturedTemp::Board => "Motherboard",
-                };
-                widgets::temp_chip(
-                    ui,
-                    title,
-                    &format!("{:.1} °C", temp.temp),
-                    &format!(
-                        "{} · {} · {:.1} °C",
-                        temp.label, temp.device_name, temp.temp
-                    ),
-                );
+fn record_history(view: &mut CoolingView, snapshot: &CoolingSnapshot) {
+    for channel in &snapshot.channels {
+        let key = channel_key(channel);
+        if let Some(rpm) = channel.rpm {
+            let slot = view.rpm_history.entry(key.clone()).or_default();
+            if slot.last().copied() != Some(rpm) || slot.len() < 2 {
+                slot.push(rpm);
             }
-        });
-        egui::CollapsingHeader::new("All sensors")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for temp in &snapshot.temps {
-                        widgets::temp_chip(
-                            ui,
-                            &temp.label,
-                            &format!("{:.1} °C", temp.temp),
-                            &format!(
-                                "{} · {} · {:.1} °C",
-                                temp.label, temp.device_name, temp.temp
-                            ),
-                        );
-                    }
-                });
-            });
-    });
+            if slot.len() > 8 {
+                slot.remove(0);
+            }
+        }
+        if let Some(duty) = channel.duty {
+            let slot = view.duty_history.entry(key).or_default();
+            if slot.last().copied() != Some(duty) || slot.len() < 2 {
+                slot.push(duty);
+            }
+            if slot.len() > 8 {
+                slot.remove(0);
+            }
+        }
+    }
+    for temp in &snapshot.temps {
+        let key = format!("{}/{}", temp.device_uid, temp.name);
+        let slot = view.temp_history.entry(key).or_default();
+        slot.push(temp.temp);
+        if slot.len() > 24 {
+            slot.remove(0);
+        }
+    }
+}
+
+pub fn channel_badge(view: &CoolingView, channel: &ChannelLive) -> Option<&'static str> {
+    let key = channel_key(channel);
+    if let Some(samples) = view.rpm_history.get(&key) {
+        if samples.len() >= 3 && samples.iter().all(|rpm| *rpm == 0) {
+            return Some("Not connected");
+        }
+    } else if channel.rpm == Some(0) {
+        return Some("Not connected");
+    }
+    if !channel.controllable {
+        return Some("Runs at full power / not controllable");
+    }
+    if let Some(samples) = view.duty_history.get(&key) {
+        if samples.len() >= 3
+            && samples
+                .windows(2)
+                .all(|pair| (pair[0] - pair[1]).abs() < 0.5)
+            && samples.last().copied().unwrap_or(0.0) >= 99.0
+        {
+            return Some("Runs at full power / not controllable");
+        }
+    }
+    None
 }
 
 fn draw_bulk_bar(
@@ -529,11 +623,11 @@ fn draw_bulk_bar(
             }
             ui.separator();
             ui.label("Apply to selected");
-            if ui.button("BIOS / unmanaged").clicked() {
+            if ui.button("Automatic (BIOS)").clicked() {
                 request_apply(worker, view, snapshot, ChannelMode::Bios);
             }
-            ui.add(egui::Slider::new(&mut view.duty_draft, 0..=100).text("duty %"));
-            if ui.button("Fixed duty").clicked() {
+            ui.add(egui::Slider::new(&mut view.duty_draft, 0..=100).text("speed %"));
+            if ui.button("Set speed (%)").clicked() {
                 request_apply(
                     worker,
                     view,
@@ -543,7 +637,7 @@ fn draw_bulk_bar(
                     },
                 );
             }
-            if ui.button("Curve").clicked() {
+            if ui.button("Follow temperature").clicked() {
                 if let Some(temp_source) = view.temp_source.clone() {
                     request_apply(
                         worker,
@@ -560,11 +654,16 @@ fn draw_bulk_bar(
     });
 }
 
-fn draw_channel_cards(ui: &mut egui::Ui, view: &mut CoolingView, snapshot: &CoolingSnapshot) {
+fn draw_channel_cards(
+    ui: &mut egui::Ui,
+    worker: &CoolingWorker,
+    view: &mut CoolingView,
+    snapshot: &CoolingSnapshot,
+) {
     widgets::section_title(ui, "Fans and pumps");
     widgets::muted(
         ui,
-        "Every CoolerControl channel is listed, including 0 RPM and unmanaged headers.",
+        "Every CoolerControl channel is listed, including 0 RPM and automatic headers.",
     );
     if snapshot.channels.is_empty() {
         ui.label("No fan or pump channels reported.");
@@ -590,7 +689,7 @@ fn draw_channel_cards(ui: &mut egui::Ui, view: &mut CoolingView, snapshot: &Cool
                 ui.vertical(|ui| {
                     ui.set_width(card_w);
                     ui.set_max_width(card_w);
-                    draw_fan_card(ui, view, idx, channel, card_w);
+                    draw_fan_card(ui, worker, view, idx, channel, card_w);
                 });
                 if (idx + 1) % cols == 0 {
                     ui.end_row();
@@ -601,6 +700,7 @@ fn draw_channel_cards(ui: &mut egui::Ui, view: &mut CoolingView, snapshot: &Cool
 
 fn draw_fan_card(
     ui: &mut egui::Ui,
+    worker: &CoolingWorker,
     view: &mut CoolingView,
     idx: usize,
     channel: &ChannelLive,
@@ -648,24 +748,93 @@ fn draw_fan_card(
                         .unwrap_or_else(|| "—".into())
                 ));
                 ui.label(format!(
-                    "Duty {}",
+                    "Speed {}",
                     channel
                         .duty
                         .map(|duty| format!("{duty:.0}%"))
                         .unwrap_or_else(|| "—".into())
                 ));
                 ui.label(mode_label(live_mode(channel)));
-                if !channel.controllable {
-                    ui.small("Monitor only");
+                if let Some(badge) = channel_badge(view, channel) {
+                    ui.small(badge);
+                }
+                if let Some(identify) = &view.identify {
+                    if identify.key == key {
+                        ui.colored_label(WARN, format!("Identify {}s", identify.remaining_s));
+                    }
                 }
             });
         });
         duty_bar(ui, channel.duty);
+        ui.horizontal(|ui| {
+            let identifying = view.identify.as_ref().is_some_and(|state| state.key == key);
+            let can_identify = channel.controllable && !pump && view.identify.is_none();
+            if ui
+                .add_enabled(
+                    can_identify,
+                    egui::Button::new(if identifying {
+                        "Identifying…"
+                    } else {
+                        "Identify"
+                    }),
+                )
+                .clicked()
+            {
+                if !view.identify_caution_seen {
+                    view.identify_caution_pending = true;
+                    view.selected = idx;
+                } else {
+                    start_identify(worker, view, channel);
+                }
+            }
+        });
     });
     if response.response.interact(Sense::click()).clicked() {
         view.selected = idx;
         view.synced_selection = None;
+        view.scroll_to_editor = true;
     }
+}
+
+fn start_identify(worker: &CoolingWorker, view: &mut CoolingView, channel: &ChannelLive) {
+    view.identify = Some(IdentifyState {
+        key: channel_key(channel),
+        remaining_s: 4,
+    });
+    if view.demo {
+        return;
+    }
+    worker.identify(channel.device_uid.clone(), channel.channel.clone());
+}
+
+fn draw_identify_caution(ui: &mut egui::Ui, worker: &CoolingWorker, view: &mut CoolingView) {
+    if !view.identify_caution_pending {
+        return;
+    }
+    egui::Window::new("Identify this fan")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ui.ctx(), |ui| {
+            ui.label("Identify spins this fan up for a few seconds so you can hear or see which header it is.");
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    view.identify_caution_pending = false;
+                }
+                if ui.button("Identify").clicked() {
+                    view.identify_caution_seen = true;
+                    view.identify_caution_pending = false;
+                    if let Some(channel) = view
+                        .snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.channels.get(view.selected))
+                        .cloned()
+                    {
+                        start_identify(worker, view, &channel);
+                    }
+                }
+            });
+        });
 }
 
 fn draw_channel_editor(
@@ -703,7 +872,24 @@ fn draw_channel_editor(
                 }
             }
         });
-        if is_pump(channel) {
+        let mut pump = channel.pump;
+        if ui.checkbox(&mut pump, "This is the pump").changed() {
+            if let Some(live) = view
+                .snapshot
+                .as_mut()
+                .and_then(|snapshot| snapshot.channels.get_mut(view.selected))
+            {
+                live.pump = pump;
+            }
+            if !view.demo {
+                worker.mark_pump(
+                    channel.device_uid.clone(),
+                    channel.channel.clone(),
+                    pump,
+                );
+            }
+        }
+        if pump {
             ui.colored_label(
                 WARN,
                 "This channel is a pump. Keep it at 60% or higher unless you know the loop can take less.",
@@ -714,23 +900,23 @@ fn draw_channel_editor(
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut view.mode, ModeDraft::Bios, "BIOS / unmanaged");
-            ui.selectable_value(&mut view.mode, ModeDraft::Fixed, "Fixed duty");
-            ui.selectable_value(&mut view.mode, ModeDraft::Curve, "Curve");
+            ui.selectable_value(&mut view.mode, ModeDraft::Bios, "Automatic (BIOS)");
+            ui.selectable_value(&mut view.mode, ModeDraft::Fixed, "Set speed (%)");
+            ui.selectable_value(&mut view.mode, ModeDraft::Curve, "Follow temperature");
         });
         match view.mode {
             ModeDraft::Bios => {
                 ui.label("Returns the header to firmware control, or CoolerControl unmanaged if reset is unavailable.");
-                if ui.button("Apply BIOS / unmanaged").clicked() {
+                if ui.button("Apply Automatic (BIOS)").clicked() {
                     request_apply_one(worker, view, channel, ChannelMode::Bios);
                 }
             }
             ModeDraft::Fixed => {
                 ui.add(
                     egui::Slider::new(&mut view.duty_draft, channel.min_duty..=channel.max_duty)
-                        .text("duty %"),
+                        .text("speed %"),
                 );
-                if ui.button("Apply fixed duty").clicked() {
+                if ui.button("Apply speed").clicked() {
                     request_apply_one(
                         worker,
                         view,
@@ -773,7 +959,7 @@ fn draw_channel_editor(
                     if ui.button("Remove last").clicked() && view.curve_points.len() > 2 {
                         view.curve_points.pop();
                     }
-                    if ui.button("Apply curve").clicked() {
+                    if ui.button("Apply Follow temperature").clicked() {
                         if let Some(temp_source) = view.temp_source.clone() {
                             request_apply_one(
                                 worker,
@@ -890,7 +1076,9 @@ fn draw_pump_confirm(ui: &mut egui::Ui, worker: &CoolingWorker, view: &mut Cooli
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ui.ctx(), |ui| {
             ui.label("A selected channel is a pump.");
-            ui.label("Setting a pump below 60% fixed duty, or onto a curve, can starve the loop.");
+            ui.label(
+                "Setting a pump below 60% speed, or to Follow temperature, can starve the loop.",
+            );
             for (_, _, label) in &pending.targets {
                 ui.label(format!("• {label}"));
             }
@@ -1070,14 +1258,18 @@ mod tests {
                 profile_uid: Some("0".into()),
             }),
             owned_profile: None,
+            pump: label.to_ascii_lowercase().contains("pump")
+                || name.to_ascii_lowercase().contains("pump"),
         }
     }
 
     #[test]
-    fn pump_is_detected_from_friendly_name_or_channel() {
-        assert!(is_pump(&channel("Pump", "fan7")));
-        assert!(is_pump(&channel("AIO", "pump")));
-        assert!(!is_pump(&channel("CPU Fan", "fan1")));
+    fn pump_mark_comes_from_the_saved_toggle_not_the_channel_name() {
+        let mut marked = channel("CPU Fan", "fan1");
+        marked.pump = true;
+        assert!(is_pump(&marked));
+        assert!(!is_pump(&channel("Front Intake", "fan2")));
+        assert!(!is_pump(&channel("Fan 7", "fan7")));
     }
 
     #[test]

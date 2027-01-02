@@ -185,7 +185,7 @@ impl ksni::Tray for MasterTray {
         );
         items.push(
             StandardItem {
-                label: "Open Cooling".into(),
+                label: "Open Fans".into(),
                 activate: Box::new(|this: &mut Self| {
                     this.flags.request_open_cooling();
                 }),

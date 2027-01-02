@@ -26,10 +26,10 @@ pub fn nav_button(ui: &mut egui::Ui, selected: bool, label: &str) -> bool {
     } else {
         Stroke::new(1.0_f32, BORDER)
     };
-    let width = if ui.available_width() < 820.0 {
-        112.0
+    let width = if ui.available_width() < 980.0 {
+        108.0
     } else {
-        148.0
+        132.0
     };
     ui.add(
         egui::Button::new(RichText::new(label).size(18.0).strong().color(TEXT))

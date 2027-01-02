@@ -28,6 +28,8 @@ pub struct ChannelLive {
     pub max_duty: u8,
     pub setting: Option<ChannelSetting>,
     pub owned_profile: Option<Profile>,
+    #[serde(default)]
+    pub pump: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,6 +237,43 @@ impl CoolingSession {
         self.config.save()
     }
 
+    pub fn save_pump_mark(&mut self, device_uid: &str, channel: &str, pump: bool) -> Result<()> {
+        self.config.set_pump(device_uid, channel, pump);
+        self.config.save()
+    }
+
+    pub fn capture_setting(
+        &self,
+        device_uid: &str,
+        channel: &str,
+    ) -> Result<crate::identify::SavedSetting> {
+        let settings = self.client.settings(device_uid)?;
+        Ok(crate::identify::SavedSetting::from_channel(
+            settings
+                .iter()
+                .find(|setting| setting.channel_name == channel),
+        ))
+    }
+
+    pub fn restore_setting(
+        &mut self,
+        device_uid: &str,
+        channel: &str,
+        saved: &crate::identify::SavedSetting,
+    ) -> Result<()> {
+        match saved {
+            crate::identify::SavedSetting::Bios => {
+                self.apply_mode(device_uid, channel, ChannelMode::Bios)
+            }
+            crate::identify::SavedSetting::Manual { duty } => {
+                self.client.set_manual(device_uid, channel, *duty)
+            }
+            crate::identify::SavedSetting::Profile { uid } => {
+                self.client.set_profile(device_uid, channel, uid)
+            }
+        }
+    }
+
     fn collect_snapshot(&self) -> Result<CoolingSnapshot> {
         let devices = self.client.devices()?.devices;
         let status = self.client.status()?;
@@ -395,6 +434,7 @@ fn push_channel(
         max_duty: speed.map(|options| options.max_duty).unwrap_or(100),
         setting,
         owned_profile,
+        pump: config.is_pump(&device.uid, channel),
     });
 }
 

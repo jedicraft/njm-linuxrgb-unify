@@ -1,8 +1,8 @@
 use eframe::egui::{self, RichText};
 use rgb_ui::{
     demo_cooling_snapshot, demo_ui_state, draw_cooling, draw_dashboard, draw_lighting,
-    keep_ime_disabled_on_wayland, prepare_wayland_text_input, theme, widgets, Client, CoolingView,
-    CoolingWorker, LightingUi, RaiseRequest, UiModel, UiWorker,
+    draw_temperatures, keep_ime_disabled_on_wayland, prepare_wayland_text_input, theme, widgets,
+    Client, CoolingView, CoolingWorker, LightingUi, RaiseRequest, UiModel, UiWorker,
 };
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,7 @@ pub enum AppTab {
     Dashboard,
     Lighting,
     Cooling,
+    Temperatures,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +21,8 @@ pub enum ScreenshotView {
     Device,
     Cooling,
     Curve,
+    Temperatures,
+    Identify,
 }
 
 impl ScreenshotView {
@@ -28,8 +31,10 @@ impl ScreenshotView {
             "dashboard" => Some(Self::Dashboard),
             "lighting" => Some(Self::Lighting),
             "device" => Some(Self::Device),
-            "cooling" => Some(Self::Cooling),
+            "cooling" | "fans" => Some(Self::Cooling),
             "curve" => Some(Self::Curve),
+            "temperatures" | "temps" => Some(Self::Temperatures),
+            "identify" => Some(Self::Identify),
             _ => None,
         }
     }
@@ -86,6 +91,31 @@ impl MasterApp {
                     {
                         model.selected = idx;
                     }
+                }
+                ScreenshotView::Temperatures => {
+                    tab = AppTab::Temperatures;
+                    cooling_view.demo = true;
+                    cooling_view.phase = rgb_coolercontrol::SessionPhase::Ready;
+                    cooling_view.snapshot = Some(demo_cooling_snapshot());
+                    if let Some(snapshot) = &cooling_view.snapshot {
+                        for temp in &snapshot.temps {
+                            cooling_view.temp_history.insert(
+                                format!("{}/{}", temp.device_uid, temp.name),
+                                vec![temp.temp - 1.2, temp.temp - 0.4, temp.temp, temp.temp + 0.3],
+                            );
+                        }
+                    }
+                }
+                ScreenshotView::Identify => {
+                    tab = AppTab::Cooling;
+                    cooling_view.demo = true;
+                    cooling_view.phase = rgb_coolercontrol::SessionPhase::Ready;
+                    cooling_view.snapshot = Some(demo_cooling_snapshot());
+                    cooling_view.identify = Some(rgb_ui::cooling::IdentifyState {
+                        key: "nct6798/fan1".into(),
+                        remaining_s: 3,
+                    });
+                    cooling_view.identify_caution_seen = true;
                 }
                 ScreenshotView::Cooling | ScreenshotView::Curve => {
                     tab = AppTab::Cooling;
@@ -249,8 +279,11 @@ impl MasterApp {
                     if widgets::nav_button(ui, self.tab == AppTab::Lighting, "Lighting") {
                         self.tab = AppTab::Lighting;
                     }
-                    if widgets::nav_button(ui, self.tab == AppTab::Cooling, "Cooling") {
+                    if widgets::nav_button(ui, self.tab == AppTab::Cooling, "Fans") {
                         self.tab = AppTab::Cooling;
+                    }
+                    if widgets::nav_button(ui, self.tab == AppTab::Temperatures, "Temperatures") {
+                        self.tab = AppTab::Temperatures;
                     }
                     widgets::status_chip(ui, "daemon", self.model.connected);
                     if let Some(profile) = &self.model.active_profile {
@@ -279,6 +312,24 @@ impl MasterApp {
                 }
                 AppTab::Cooling => {
                     draw_cooling(ui, &self.cooling, &mut self.cooling_view);
+                }
+                AppTab::Temperatures => {
+                    if !self.cooling_view.demo {
+                        let latest = self.cooling.view();
+                        self.cooling_view.phase = latest.phase;
+                        self.cooling_view.snapshot = latest.snapshot;
+                    }
+                    if let Some(snapshot) = self.cooling_view.snapshot.clone() {
+                        for temp in &snapshot.temps {
+                            let key = format!("{}/{}", temp.device_uid, temp.name);
+                            let slot = self.cooling_view.temp_history.entry(key).or_default();
+                            slot.push(temp.temp);
+                            if slot.len() > 24 {
+                                slot.remove(0);
+                            }
+                        }
+                    }
+                    draw_temperatures(ui, &self.cooling_view);
                 }
             });
     }

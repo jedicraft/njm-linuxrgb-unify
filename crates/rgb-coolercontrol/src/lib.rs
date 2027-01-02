@@ -7,6 +7,7 @@ pub mod client;
 pub mod config;
 pub mod error;
 pub mod http;
+pub mod identify;
 pub mod protocol;
 pub mod session;
 pub mod token_store;
@@ -18,6 +19,9 @@ pub use protocol::{
     rgb_master_profile_name, ChannelSetting, DeviceDto, Handshake, Profile, TempSource,
     DEFAULT_HOST, DEFAULT_PORT, PROFILE_NAME_PREFIX, TOKEN_LABEL,
     UNMANAGED_PROFILE_UID,
+};
+pub use identify::{
+    run_identify, ChannelControl, IdentifyGuard, SavedSetting, IDENTIFY_DUTY, IDENTIFY_HOLD,
 };
 pub use session::{
     ChannelLive, ChannelMode, CoolingSession, CoolingSnapshot, SessionPhase, TempLive,

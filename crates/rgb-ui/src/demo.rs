@@ -234,6 +234,7 @@ fn fan(
             profile_uid: profile_uid.map(str::to_string),
         }),
         owned_profile: None,
+        pump: false,
     }
 }
 
