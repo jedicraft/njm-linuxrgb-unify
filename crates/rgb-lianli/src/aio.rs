@@ -406,12 +406,28 @@ pub fn apply_aio_patch(socket: &Path, patch: &AioPatch) -> Result<AioSnapshot> {
     if patch.lcd_path.as_deref().is_some_and(|path| path.trim().is_empty()) {
         return Err(LianLiError::msg("LCD media path is empty"));
     }
+    if brightness_only(patch) {
+        let brightness = patch.brightness.unwrap_or(100).min(100);
+        tracing::info!(
+            device = %device.device_id,
+            brightness,
+            "lianli LCD brightness write"
+        );
+        client.set_lcd_brightness(&device.device_id, brightness)?;
+        return read_snapshot_inner(&mut client);
+    }
     let info = client.daemon_info()?;
+    let live = client.get_config()?;
     let mut config = load_config_for_write(&mut client, &info.config_path)?;
+    let before = config.clone();
     overlay_aio(&mut config, &device, patch)?;
-    if patch.lcd_type.is_some() || patch.lcd_path.is_some() || patch.template_id.is_some() {
+    let media_change =
+        patch.lcd_type.is_some() || patch.lcd_path.is_some() || patch.template_id.is_some();
+    if media_change {
         overlay_lcd(&mut config, &device.device_id, patch)?;
     }
+    let aio_changed = aio_fields_changed(&before, &config);
+    let lcd_changed = lcd_fields_changed(&before, &config);
     tracing::info!(
         device = %device.device_id,
         pump = ?patch.pump,
@@ -421,14 +437,109 @@ pub fn apply_aio_patch(socket: &Path, patch: &AioPatch) -> Result<AioSnapshot> {
         theme_index = ?patch.theme_index,
         lcd_type = ?patch.lcd_type,
         lcd_path = ?patch.lcd_path,
+        aio_changed,
+        lcd_changed,
         lcds = config.get("lcds").and_then(|v| v.as_array()).map(|v| v.len()).unwrap_or(0),
         "lianli AIO/LCD write"
     );
-    client.set_config(config)?;
+    if !aio_changed && !lcd_changed && patch.brightness.is_none() {
+        tracing::info!("skipping identical lianli write");
+        return read_snapshot_inner(&mut client);
+    }
+    if lcd_changed && !aio_changed {
+        wait_for_media_idle(&mut client)?;
+        let live_lcds = live
+            .get("lcds")
+            .and_then(|v| v.as_array())
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let write_lcds = config
+            .get("lcds")
+            .and_then(|v| v.as_array())
+            .map(|v| v.len())
+            .unwrap_or(0);
+        // SetLcdMedia persists the daemon's in-memory config. If GetConfig
+        // already collapsed an extra LCD entry that is still on disk, a
+        // SetLcdMedia write would drop it, so keep the disk-preserving SetConfig.
+        if write_lcds > live_lcds {
+            tracing::info!("LCD media write uses SetConfig to keep extra LCD entries");
+            client.set_config(config)?;
+        } else if let Some(entry) = find_lcd(&config, &device.device_id) {
+            let ipc_id = crate::backend::lcd_ipc_device_id(&entry);
+            tracing::info!(ipc_id = %ipc_id, "LCD media write uses SetLcdMedia");
+            client.set_lcd_media(&ipc_id, entry)?;
+        } else {
+            return Err(LianLiError::msg("No LCD entry matches this AIO"));
+        }
+        wait_for_media_idle(&mut client)?;
+    } else if aio_changed || lcd_changed {
+        // AIO pump/fan, rotation, theme, and colours have no narrower IPC
+        // method in lian-li-linux 1.1.6. The upstream GUI saves them with SetConfig.
+        client.set_config(config)?;
+    }
     if let Some(brightness) = patch.brightness {
-        let _ = client.set_lcd_brightness(&device.device_id, brightness.min(100));
+        let current = before
+            .get("aio")
+            .and_then(|aio| aio.get(&device.device_id))
+            .and_then(|entry| entry.get("brightness"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u8);
+        if current != Some(brightness.min(100)) || aio_changed {
+            let _ = client.set_lcd_brightness(&device.device_id, brightness.min(100));
+        }
     }
     read_snapshot_inner(&mut client)
+}
+
+fn brightness_only(patch: &AioPatch) -> bool {
+    patch.brightness.is_some()
+        && patch.pump.is_none()
+        && patch.fans.is_none()
+        && patch.rotation.is_none()
+        && patch.theme_index.is_none()
+        && patch.str_color.is_none()
+        && patch.val_color.is_none()
+        && patch.lcd_type.is_none()
+        && patch.lcd_path.is_none()
+        && patch.template_id.is_none()
+}
+
+fn aio_fields_changed(before: &Value, after: &Value) -> bool {
+    before.get("aio") != after.get("aio") || before.get("fan_curves") != after.get("fan_curves")
+}
+
+fn lcd_fields_changed(before: &Value, after: &Value) -> bool {
+    before.get("lcds") != after.get("lcds")
+}
+
+fn wait_for_media_idle(client: &mut LianLiClient) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let telemetry = client.get_telemetry().unwrap_or(Value::Null);
+        if media_is_idle(&telemetry) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            tracing::warn!("LCD media swap did not finish before the next write");
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+fn media_is_idle(telemetry: &Value) -> bool {
+    let Some(map) = telemetry.get("media_preparation").and_then(|v| v.as_object()) else {
+        return true;
+    };
+    map.values().all(|status| {
+        let state = status.get("state").and_then(|v| v.as_str()).unwrap_or("ready");
+        let stage = status
+            .get("runtime")
+            .and_then(|runtime| runtime.get("stage"))
+            .and_then(|v| v.as_str());
+        matches!(state, "ready" | "failed")
+            && !matches!(stage, Some("starting_source"))
+    })
 }
 
 fn overlay_aio(config: &mut Value, device: &DeviceInfo, patch: &AioPatch) -> Result<()> {

@@ -75,7 +75,7 @@ pub enum IpcRequest {
     },
     SetLcdMedia {
         device_id: String,
-        config: LcdConfig,
+        config: serde_json::Value,
     },
     SetLcdBrightness {
         device_id: String,

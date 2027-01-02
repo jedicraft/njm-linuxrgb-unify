@@ -1,6 +1,6 @@
 use crate::error::{LianLiError, Result};
 use crate::protocol::{
-    DaemonInfo, IpcRequest, IpcResponse, LcdConfig, RgbEffect, WriteGuard, DEFAULT_SYSTEM_SOCKET,
+    DaemonInfo, IpcRequest, IpcResponse, RgbEffect, WriteGuard, DEFAULT_SYSTEM_SOCKET,
 };
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -96,10 +96,10 @@ impl LianLiClient {
         })
     }
 
-    pub fn set_lcd_media(&mut self, device_id: &str, config: LcdConfig) -> Result<()> {
+    pub fn set_lcd_media(&mut self, device_id: &str, config: serde_json::Value) -> Result<()> {
         self.guarded(IpcRequest::SetLcdMedia {
             device_id: device_id.to_string(),
-            config: BoxConfig(config).0,
+            config,
         })
     }
 
@@ -210,6 +210,3 @@ impl LianLiClient {
         Ok(serde_json::from_str(response.trim())?)
     }
 }
-
-// Helper to keep SetLcdMedia field named `config` without clippy noise.
-struct BoxConfig(LcdConfig);

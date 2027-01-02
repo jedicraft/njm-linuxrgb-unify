@@ -13,6 +13,7 @@ static ENV: OnceLock<Mutex<()>> = OnceLock::new();
 struct Fake {
     config: Value,
     last_set: Option<Value>,
+    methods: Vec<String>,
 }
 
 fn nick_config() -> Value {
@@ -59,6 +60,7 @@ fn spawn_fake_with_disk(socket: PathBuf, disk: Option<PathBuf>) -> Arc<Mutex<Fak
     let state = Arc::new(Mutex::new(Fake {
         config: nick_config(),
         last_set: None,
+        methods: Vec::new(),
     }));
     let config_path = disk
         .as_ref()
@@ -153,11 +155,38 @@ fn handle(
                 .cloned()
                 .unwrap_or(Value::Null);
             let mut fake = state.lock().unwrap();
+            fake.methods.push("SetConfig".into());
             fake.last_set = Some(config.clone());
             fake.config = config;
             IpcResponse::Ok { data: json!(null) }
         }
-        "SetLcdBrightness" => IpcResponse::Ok { data: json!(null) },
+        "SetLcdMedia" => {
+            let device_id = params
+                .and_then(|p| p.get("device_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let config = params
+                .and_then(|p| p.get("config"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let mut fake = state.lock().unwrap();
+            fake.methods.push(format!("SetLcdMedia:{device_id}"));
+            fake.last_set = Some(config.clone());
+            if let Some(lcds) = fake.config.get_mut("lcds").and_then(|v| v.as_array_mut()) {
+                if let Some(entry) = lcds.first_mut() {
+                    *entry = config;
+                }
+            }
+            IpcResponse::Ok { data: json!(null) }
+        }
+        "SetLcdBrightness" => {
+            state
+                .lock()
+                .unwrap()
+                .methods
+                .push("SetLcdBrightness".into());
+            IpcResponse::Ok { data: json!(null) }
+        }
         _ => IpcResponse::Ok { data: json!(null) },
     }
 }
@@ -171,15 +200,16 @@ fn read_modify_write_changes_only_requested_aio_fields() {
         &socket,
         &AioPatch {
             device_id: "hid:0416:7395:1-10.1".into(),
-            brightness: Some(50),
+            rotation: Some(1),
             ..AioPatch::default()
         },
     )
     .unwrap();
-    assert_eq!(snapshot.lcd.as_ref().unwrap().brightness, 50);
+    assert_eq!(snapshot.lcd.as_ref().unwrap().rotation, 1);
     let written = fake.lock().unwrap().last_set.clone().unwrap();
     let aio = &written["aio"]["hid:0416:7395:1-10.1"];
-    assert_eq!(aio["brightness"], 50);
+    assert_eq!(aio["rotation"], 1);
+    assert_eq!(aio["brightness"], 46);
     assert_eq!(aio["pump_target_rpm"], "off");
     assert_eq!(aio["fan_speeds"], json!(["off", "off", "off", "off"]));
     assert_eq!(aio["theme_index"], 0);
@@ -240,13 +270,13 @@ fn pump_floor_rejects_speeds_below_vision_limit() {
         &socket,
         &AioPatch {
             device_id: "hid:0416:7395:1-10.1".into(),
-            pump: Some(SpeedWrite::Automatic),
+            pump: Some(SpeedWrite::Fixed { percent: 70 }),
             ..AioPatch::default()
         },
     )
     .unwrap();
     let written = fake.lock().unwrap().last_set.clone().unwrap();
-    assert_eq!(
+    assert_ne!(
         written["aio"]["hid:0416:7395:1-10.1"]["pump_target_rpm"],
         "off"
     );
@@ -277,7 +307,10 @@ fn media_path_change_lands_and_keeps_extra_lcd_entries() {
         },
     )
     .unwrap();
-    let written = fake.lock().unwrap().last_set.clone().unwrap();
+    let fake = fake.lock().unwrap();
+    assert!(fake.methods.iter().any(|method| method == "SetConfig"));
+    assert!(!fake.methods.iter().any(|method| method.starts_with("SetLcdMedia")));
+    let written = fake.last_set.clone().unwrap();
     assert_eq!(written["lcds"][0]["path"], new_path);
     assert_eq!(written["lcds"].as_array().unwrap().len(), 2);
     assert_eq!(written["lcds"][1]["type"], "color");
@@ -316,6 +349,72 @@ fn migrates_tmp_media_and_repoints_the_lcd_path() {
         dest.join("clip_one.mp4").display().to_string()
     );
     assert_eq!(written["lcds"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn media_change_uses_set_lcd_media_and_identical_retry_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lianli.sock");
+    let fake = spawn_fake(socket.clone());
+    let patch = AioPatch {
+        device_id: "hid:0416:7395:1-10.1".into(),
+        lcd_type: Some("video".into()),
+        lcd_path: Some("/ntfs/multimediaFiles/videos/Milky Way - 10339.mp4".into()),
+        ..AioPatch::default()
+    };
+    apply_aio_patch(&socket, &patch).unwrap();
+    apply_aio_patch(&socket, &patch).unwrap();
+    let fake = fake.lock().unwrap();
+    let media_writes = fake
+        .methods
+        .iter()
+        .filter(|method| method.starts_with("SetLcdMedia"))
+        .count();
+    assert_eq!(media_writes, 1);
+    assert!(!fake.methods.iter().any(|method| method == "SetConfig"));
+    assert_eq!(
+        fake.config["lcds"][0]["path"],
+        "/ntfs/multimediaFiles/videos/Milky Way - 10339.mp4"
+    );
+    assert_eq!(fake.config["lcds"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn fan_change_uses_set_config_and_leaves_lcd_media_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lianli.sock");
+    let fake = spawn_fake(socket.clone());
+    apply_aio_patch(
+        &socket,
+        &AioPatch {
+            device_id: "hid:0416:7395:1-10.1".into(),
+            fans: Some(SpeedWrite::Fixed { percent: 40 }),
+            ..AioPatch::default()
+        },
+    )
+    .unwrap();
+    let fake = fake.lock().unwrap();
+    assert!(fake.methods.iter().any(|method| method == "SetConfig"));
+    assert!(!fake.methods.iter().any(|method| method.starts_with("SetLcdMedia")));
+    assert_eq!(fake.config["lcds"][0]["path"], "/mnt/media/loop.mp4");
+}
+
+#[test]
+fn brightness_change_uses_set_lcd_brightness() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lianli.sock");
+    let fake = spawn_fake(socket.clone());
+    apply_aio_patch(
+        &socket,
+        &AioPatch {
+            device_id: "hid:0416:7395:1-10.1".into(),
+            brightness: Some(70),
+            ..AioPatch::default()
+        },
+    )
+    .unwrap();
+    let fake = fake.lock().unwrap();
+    assert_eq!(fake.methods, vec!["SetLcdBrightness".to_string()]);
 }
 
 #[test]

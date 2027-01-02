@@ -258,6 +258,7 @@ impl MediaPicker {
 
 enum Command {
     Write(AioPatch),
+    Brightness(u8),
     CheckMedia { path: String, media_type: String },
     ImportMedia { path: String },
     RetryMedia,
@@ -276,8 +277,27 @@ impl LianLiWorker {
         let worker_snapshot = snapshot.clone();
         thread::spawn(move || {
             let mut last_poll = Instant::now() - Duration::from_secs(2);
+            let mut pending_brightness: Option<(u8, Instant)> = None;
+            let mut last_media: Option<(String, String)> = None;
             loop {
+                if let Some((brightness, queued_at)) = pending_brightness {
+                    if queued_at.elapsed() >= Duration::from_millis(200) {
+                        pending_brightness = None;
+                        let device_id = worker_snapshot.lock().unwrap().snapshot.device_id.clone();
+                        if !device_id.is_empty() {
+                            let _ = client.request(&DaemonRequest::LianliAioWrite {
+                                patch: json!({
+                                    "device_id": device_id,
+                                    "brightness": brightness
+                                }),
+                            });
+                        }
+                    }
+                }
                 match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Command::Brightness(brightness)) => {
+                        pending_brightness = Some((brightness, Instant::now()));
+                    }
                     Ok(Command::Write(patch)) => {
                         match client.request(&DaemonRequest::LianliAioWrite {
                             patch: serde_json::to_value(&patch).unwrap_or(json!({})),
@@ -303,6 +323,16 @@ impl LianLiWorker {
                                 tracing::info!(path = %path, readable, "CheckMediaAccess result");
                                 let mut view = worker_snapshot.lock().unwrap();
                                 if readable {
+                                    let already = last_media.as_ref().is_some_and(|(last_path, last_type)| {
+                                        last_path == &path && last_type == &media_type
+                                    }) || view.snapshot.lcd.as_ref().is_some_and(|lcd| {
+                                        lcd.path.as_deref() == Some(path.as_str())
+                                            && lcd.media_type == media_type
+                                    });
+                                    if already {
+                                        tracing::info!(path = %path, "skipping identical LCD media write");
+                                        continue;
+                                    }
                                     let device_id = view.snapshot.device_id.clone();
                                     drop(view);
                                     tracing::info!(path = %path, media_type = %media_type, "applying LCD media");
@@ -313,7 +343,10 @@ impl LianLiWorker {
                                             "lcd_path": path
                                         }),
                                     }) {
-                                        Ok(written) => apply_snapshot(&worker_snapshot, written),
+                                        Ok(written) => {
+                                            last_media = Some((path.clone(), media_type.clone()));
+                                            apply_snapshot(&worker_snapshot, written);
+                                        }
                                         Err(err) => {
                                             tracing::warn!(error = %err, "LCD media write failed");
                                             worker_snapshot.lock().unwrap().error =
@@ -389,6 +422,10 @@ impl LianLiWorker {
 
     pub fn write(&self, patch: AioPatch) {
         let _ = self.tx.send(Command::Write(patch));
+    }
+
+    pub fn set_brightness(&self, brightness: u8) {
+        let _ = self.tx.send(Command::Brightness(brightness));
     }
 
     pub fn check_media(&self, path: String, media_type: String) {
@@ -876,7 +913,13 @@ fn draw_lcd(ui: &mut egui::Ui, worker: &LianLiWorker, view: &mut LianLiView) {
                 worker.import_media(view.media_path.clone());
             }
         }
-        ui.add(egui::Slider::new(&mut view.brightness, 0..=100).text("Brightness %"));
+        if ui
+            .add(egui::Slider::new(&mut view.brightness, 0..=100).text("Brightness %"))
+            .changed()
+            && !view.demo
+        {
+            worker.set_brightness(view.brightness);
+        }
         ui.horizontal(|ui| {
             ui.label("Rotation");
             for (value, label) in [(0, "0°"), (1, "90°"), (2, "180°"), (3, "270°")] {
