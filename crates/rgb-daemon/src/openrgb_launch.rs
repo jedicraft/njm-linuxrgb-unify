@@ -569,6 +569,22 @@ impl OpenRgbCrashLoop {
         self.reason = None;
     }
 
+    /// A new child is starting. Drop the previous failure text so doctor and
+    /// the UI do not treat a recovery attempt as a finished crash loop.
+    pub fn note_launch_started(&mut self) {
+        self.reason = None;
+    }
+
+    /// Back off after a condition that should keep retrying: the OpenRGB
+    /// binary is missing, the spawn failed, or the SDK port was still bound.
+    /// These do not count toward the quick-failure stop.
+    pub fn note_transient(&mut self, detail: &str) -> Duration {
+        self.reason = Some(launch_failure_reason(detail));
+        let delay = self.delay;
+        self.delay = (self.delay * 2).min(OPENRGB_BACKOFF_CAP);
+        delay
+    }
+
     /// Record a launch that exited before it could serve the SDK, or that
     /// failed to start. `lived` is how long the launch set stayed alive.
     pub fn note_failure(&mut self, lived: Duration, detail: &str) -> CrashLoopDecision {

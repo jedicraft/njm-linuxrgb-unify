@@ -108,6 +108,14 @@ fn crash_loop_backs_off_and_stops_after_quick_failures() {
     );
     assert!(!slow.give_up);
     assert_eq!(slow.quick_failures, 0);
+
+    for _ in 0..OPENRGB_MAX_QUICK_FAILURES + 2 {
+        let delay = crash.note_transient("OpenRGB executable not found");
+        assert!(delay <= OPENRGB_BACKOFF_CAP);
+        assert!(!crash.gave_up());
+    }
+    crash.note_launch_started();
+    assert!(crash.reason().is_none());
 }
 
 #[test]

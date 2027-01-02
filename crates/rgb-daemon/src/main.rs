@@ -220,7 +220,8 @@ async fn supervise_openrgb(
                 }
                 let lived = managed.launched_for();
                 let stderr = managed.stderr_text();
-                if managed.exited_with_bind_error() {
+                let bind_error = managed.exited_with_bind_error();
+                if bind_error {
                     warn!("managed OpenRGB exited because the SDK port was still bound; waiting to relaunch");
                 } else {
                     warn!("managed OpenRGB launch set exited; relaunching once the port is free");
@@ -228,6 +229,13 @@ async fn supervise_openrgb(
                 stop_managed_openrgb(managed);
                 *guard = None;
                 drop(guard);
+                if bind_error {
+                    let delay =
+                        crash.note_transient("OpenRGB exited because the SDK port was still bound");
+                    publish_launch_status(&launch_status, &crash);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
                 let decision = crash.note_failure(lived, &stderr);
                 publish_launch_status(&launch_status, &crash);
                 if decision.give_up {
@@ -270,14 +278,10 @@ async fn supervise_openrgb(
         let binary = match resolve_openrgb(&resolve_ctx) {
             Ok(path) => path,
             Err(err) => {
-                let decision = crash.note_failure(Duration::ZERO, &err.to_string());
+                let delay = crash.note_transient(&err.to_string());
                 publish_launch_status(&launch_status, &crash);
-                warn!(error = %err, "could not launch OpenRGB");
-                if decision.give_up {
-                    warn!("OpenRGB crash loop; stopped relaunching");
-                    continue;
-                }
-                tokio::time::sleep(decision.delay).await;
+                warn!(error = %err, "could not find OpenRGB; will retry");
+                tokio::time::sleep(delay).await;
                 continue;
             }
         };
@@ -303,17 +307,15 @@ async fn supervise_openrgb(
         match launch_openrgb(&binary, port) {
             Ok(managed) => {
                 info!(pid = managed.pgid, "managed OpenRGB launch started");
+                crash.note_launch_started();
+                publish_launch_status(&launch_status, &crash);
                 *slot.lock().await = Some(managed);
             }
             Err(err) => {
-                let decision = crash.note_failure(Duration::ZERO, &err.to_string());
+                let delay = crash.note_transient(&err.to_string());
                 publish_launch_status(&launch_status, &crash);
-                warn!(error = %err, "could not launch OpenRGB");
-                if decision.give_up {
-                    warn!("OpenRGB crash loop; stopped relaunching");
-                    continue;
-                }
-                tokio::time::sleep(decision.delay).await;
+                warn!(error = %err, "could not launch OpenRGB; will retry");
+                tokio::time::sleep(delay).await;
             }
         }
     }
