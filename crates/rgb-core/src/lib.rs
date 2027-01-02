@@ -21,10 +21,10 @@ pub use engine::{ApplyReport, DeviceApplyResult, Engine};
 pub use error::{CoreError, Result};
 pub use ipc::{
     resolve_socket_path, scale_color, BackendStatus, DaemonRequest, DaemonResponse, DaemonStatus,
-    ModesPayload, ProfilesPayload, UiState, DEFAULT_SOCKET_PATH,
+    ModesPayload, ProfilesPayload, UiState, DEFAULT_SOCKET_PATH, MAX_IPC_LINE_BYTES,
 };
 pub use ownership::OwnershipTable;
 pub use profile::Profile;
-pub use store::{load_profile_file, save_profile_file, ProfileStore};
+pub use store::{load_profile_file, sanitize_profile_name, save_profile_file, ProfileStore};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

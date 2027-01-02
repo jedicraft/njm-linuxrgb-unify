@@ -19,11 +19,11 @@ license = "MIT"
 authors = ["rgb-master contributors"]
 
 [workspace.dependencies]
-rgb-core = { path = "crates/rgb-core" }
-rgb-openrgb = { path = "crates/rgb-openrgb" }
-rgb-lianli = { path = "crates/rgb-lianli" }
-rgb-g512 = { path = "crates/rgb-g512" }
-rgb-coolercontrol = { path = "crates/rgb-coolercontrol" }
+rgb-core = { path = "crates/rgb-core", version = "0.1.0" }
+rgb-openrgb = { path = "crates/rgb-openrgb", version = "0.1.0" }
+rgb-lianli = { path = "crates/rgb-lianli", version = "0.1.0" }
+rgb-g512 = { path = "crates/rgb-g512", version = "0.1.0" }
+rgb-coolercontrol = { path = "crates/rgb-coolercontrol", version = "0.1.0" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

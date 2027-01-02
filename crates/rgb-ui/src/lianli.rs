@@ -1043,7 +1043,7 @@ fn pick_with_portal() -> Result<Option<String>, String> {
                 let Some(uri) = files.uris().first() else {
                     return Ok(None);
                 };
-                file_uri_to_path(uri.as_ref())
+                file_uri_to_path(uri.as_str())
                     .map(Some)
                     .ok_or_else(|| {
                         format!("The portal returned a path that is not a local file: {uri}")
@@ -1058,7 +1058,7 @@ fn pick_with_portal() -> Result<Option<String>, String> {
 fn pick_with_fallback(portal_error: &str) -> PickerOutcome {
     for (bin, args) in [
         (
-            "zenity",
+            "/usr/bin/zenity",
             vec![
                 "--file-selection",
                 "--title=Choose LCD media",
@@ -1066,7 +1066,7 @@ fn pick_with_fallback(portal_error: &str) -> PickerOutcome {
             ],
         ),
         (
-            "kdialog",
+            "/usr/bin/kdialog",
             vec![
                 "--getopenfilename",
                 ".",
@@ -1181,8 +1181,8 @@ mod tests {
 
     #[test]
     fn picker_result_updates_the_draft_and_survives_snapshot_refresh() {
-        let old = "/ntfs/multimediaFiles/videos/Sonic-SYZ-final_480x480_mid_send.mp4";
-        let picked = "/ntfs/multimediaFiles/videos/next-clip.gif";
+        let old = "/var/lib/rgb-master/lcd-media/current.mp4";
+        let picked = "/tmp/next-clip.gif";
         let mut view = synced_view(old);
         let mut worker = synced_view(old);
         worker.snapshot.liquid_c = Some(33.0);
@@ -1203,12 +1203,12 @@ mod tests {
 
     #[test]
     fn successful_import_is_the_only_worker_update_that_replaces_the_draft() {
-        let mut view = synced_view("/ntfs/old.mp4");
-        apply_media_draft(&mut view, "/ntfs/picked.mp4".into());
-        let mut worker = synced_view("/ntfs/old.mp4");
-        worker.media_path = "/ntfs/old.mp4".into();
+        let mut view = synced_view("/tmp/old.mp4");
+        apply_media_draft(&mut view, "/tmp/picked.mp4".into());
+        let mut worker = synced_view("/tmp/old.mp4");
+        worker.media_path = "/tmp/old.mp4".into();
         refresh_lianli_view(&mut view, &worker);
-        assert_eq!(view.media_path, "/ntfs/picked.mp4");
+        assert_eq!(view.media_path, "/tmp/picked.mp4");
 
         worker.staged_media_path = Some("/var/lib/rgb-master/lcd-media/picked.mp4".into());
         refresh_lianli_view(&mut view, &worker);
@@ -1232,8 +1232,8 @@ mod tests {
     #[test]
     fn portal_file_uris_decode_to_local_paths() {
         assert_eq!(
-            file_uri_to_path("file:///ntfs/multimediaFiles/videos/clip%20one.mp4").as_deref(),
-            Some("/ntfs/multimediaFiles/videos/clip one.mp4")
+            file_uri_to_path("file:///tmp/media/clip%20one.mp4").as_deref(),
+            Some("/tmp/media/clip one.mp4")
         );
     }
 }

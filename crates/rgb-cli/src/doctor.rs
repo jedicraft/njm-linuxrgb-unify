@@ -837,7 +837,7 @@ fn user_config_path() -> PathBuf {
 }
 
 fn systemctl(args: &[&str]) -> Option<String> {
-    let output = Command::new("systemctl")
+    let output = Command::new("/usr/bin/systemctl")
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -872,7 +872,7 @@ fn journal_unit(user: bool, units: &[&str], since: Option<&str>) -> Option<Strin
         args.push("-n".into());
         args.push("200".into());
     }
-    let output = Command::new("journalctl")
+    let output = Command::new("/usr/bin/journalctl")
         .args(&args)
         .stdin(Stdio::null())
         .output()

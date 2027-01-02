@@ -65,6 +65,15 @@ fn default_true() -> bool {
     true
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|addr| addr.is_loopback())
+        .unwrap_or(false)
+}
+
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
@@ -91,6 +100,13 @@ impl DaemonConfig {
             return Ok(Self::default());
         }
         let raw = fs::read_to_string(path)?;
-        Ok(toml::from_str(&raw)?)
+        let config: Self = toml::from_str(&raw)?;
+        if !is_loopback_host(&config.openrgb_host) {
+            anyhow::bail!(
+                "OpenRGB host must be loopback, got {}",
+                config.openrgb_host
+            );
+        }
+        Ok(config)
     }
 }

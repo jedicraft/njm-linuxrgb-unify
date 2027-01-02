@@ -25,10 +25,17 @@ for sock in /run/user/*/rgb-master.sock /run/rgb-master/rgb-master.sock; do
   case "$runtime_dir" in
     /run/user/*)
       uid="${runtime_dir#/run/user/}"
+      case "$uid" in
+        *[!0-9]*|"") continue ;;
+      esac
       user="$(getent passwd "$uid" | cut -d: -f1 || true)"
       [ -n "$user" ] || continue
       BIN="$(user_bin "$user")"
       [ -n "$BIN" ] && [ -x "$BIN" ] || continue
+      case "$BIN$sock" in
+        *\'*|*\"*|*'
+'*) continue ;;
+      esac
       if command -v runuser >/dev/null 2>&1; then
         runuser -u "$user" -- env "XDG_RUNTIME_DIR=$runtime_dir" "$BIN" --socket "$sock" hotplug >/dev/null 2>&1 || true
       else

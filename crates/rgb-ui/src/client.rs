@@ -1,6 +1,6 @@
 use rgb_core::ipc::{resolve_socket_path, DaemonRequest, DaemonResponse, UiState};
 use rgb_core::profile::Profile;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -41,12 +41,17 @@ impl Client {
         let mut encoded = serde_json::to_string(request)?;
         encoded.push('\n');
         writer.write_all(encoded.as_bytes())?;
-        let mut lines = BufReader::new(stream).lines();
-        let line = lines
-            .next()
-            .transpose()?
-            .ok_or_else(|| anyhow::anyhow!("daemon closed the connection"))?;
-        Ok(serde_json::from_str(&line)?)
+        let mut reader =
+            BufReader::new(stream).take(rgb_core::MAX_IPC_LINE_BYTES as u64 + 1);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        if line.is_empty() {
+            anyhow::bail!("daemon closed the connection");
+        }
+        if line.len() > rgb_core::MAX_IPC_LINE_BYTES {
+            anyhow::bail!("daemon IPC response exceeds size limit");
+        }
+        Ok(serde_json::from_str(line.trim())?)
     }
 
     pub fn state(&self) -> anyhow::Result<UiState> {

@@ -325,7 +325,7 @@ fn import_session_display_env() {
     if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some() {
         return;
     }
-    let output = Command::new("systemctl")
+    let output = Command::new("/usr/bin/systemctl")
         .args(["--user", "show-environment"])
         .output();
     let Ok(output) = output else {
@@ -397,10 +397,7 @@ fn activation_token() -> Option<String> {
 }
 
 fn ksni_token() -> Option<String> {
-    ksni::current_xdg_activation_token().or_else(|| {
-        std::thread::sleep(Duration::from_millis(1));
-        ksni::current_xdg_activation_token()
-    })
+    None
 }
 
 extern "C" fn on_stop_signal(_: libc::c_int) {

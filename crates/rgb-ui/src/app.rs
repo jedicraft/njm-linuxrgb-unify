@@ -259,7 +259,7 @@ impl eframe::App for MasterApp {
             }
         }
         keep_ime_disabled_on_wayland(ctx);
-        let size = ctx.screen_rect().size();
+        let size = ctx.content_rect().size();
         let resized = self
             .last_size
             .map(|prev| (prev - size).length() > 0.5)
@@ -276,7 +276,7 @@ impl eframe::App for MasterApp {
         );
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {}
+    fn on_exit(&mut self) {}
 }
 
 impl MasterApp {

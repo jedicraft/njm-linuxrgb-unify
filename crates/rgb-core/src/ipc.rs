@@ -8,6 +8,9 @@ use std::path::PathBuf;
 /// Default system socket for rgb-masterd.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/rgb-master/rgb-master.sock";
 
+/// Maximum JSON-line IPC request or response, including the trailing newline.
+pub const MAX_IPC_LINE_BYTES: usize = 2 * 1024 * 1024;
+
 /// Resolve the control socket from the environment.
 ///
 /// Order: `RGB_MASTER_SOCKET`, `$XDG_RUNTIME_DIR/rgb-master.sock` when it

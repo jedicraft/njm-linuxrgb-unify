@@ -16,22 +16,22 @@ path = "src/main.rs"
 
 [dependencies]
 rgb-core = { workspace = true }
-rgb-g512 = { path = "../rgb-g512" }
+rgb-g512 = { path = "../rgb-g512", version = "0.1.0" }
 rgb-coolercontrol = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
-eframe = { version = "0.31.1", features = ["wgpu"] }
+eframe = { version = "0.33.3", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-ksni = "0.3.9"
+ksni = "0.4.1"
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 libc = { workspace = true }
-ashpd = { version = "0.9", default-features = false, features = ["tokio"] }
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "file_chooser"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
 rgb-openrgb = { workspace = true }
-rgb-daemon = { path = "../rgb-daemon" }
+rgb-daemon = { path = "../rgb-daemon", version = "0.1.0" }

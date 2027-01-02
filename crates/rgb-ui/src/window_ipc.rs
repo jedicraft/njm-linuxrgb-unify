@@ -3,7 +3,9 @@
 use crate::instance::{runtime_dir, window_lock_path, ExclusiveLock};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -140,11 +142,21 @@ pub fn send_command(socket: &Path, command: &WindowCommand, timeout: Duration) -
     let mut encoded = serde_json::to_string(command).unwrap_or_else(|_| "{\"cmd\":\"ping\"}".into());
     encoded.push('\n');
     writer.write_all(encoded.as_bytes())?;
-    let mut lines = BufReader::new(stream).lines();
-    let line = lines
-        .next()
-        .transpose()?
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "no reply"))?;
+    let mut reader = BufReader::new(stream).take(rgb_core::MAX_IPC_LINE_BYTES as u64 + 1);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    if line.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "no reply",
+        ));
+    }
+    if line.len() > rgb_core::MAX_IPC_LINE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "window IPC reply exceeds size limit",
+        ));
+    }
     serde_json::from_str(&line).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
@@ -228,11 +240,12 @@ fn spawn_server<F>(path: PathBuf, handler: F) -> std::io::Result<ControlServer>
 where
     F: Fn(WindowCommand) -> WindowReply + Send + 'static,
 {
-    let _ = fs::remove_file(&path);
+    remove_stale_socket(&path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let listener = UnixListener::bind(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
@@ -240,7 +253,9 @@ where
         while !stop_thread.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let _ = handle_client(stream, &handler);
+                    if peer_allowed(&stream) {
+                        let _ = handle_client(stream, &handler);
+                    }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(20));
@@ -259,9 +274,15 @@ where
 {
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut reader = BufReader::new(stream.try_clone()?).take(rgb_core::MAX_IPC_LINE_BYTES as u64 + 1);
     let mut line = String::new();
     reader.read_line(&mut line)?;
+    if line.len() > rgb_core::MAX_IPC_LINE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "window IPC request exceeds size limit",
+        ));
+    }
     let command: WindowCommand = serde_json::from_str(line.trim()).unwrap_or(WindowCommand::Ping);
     let reply = handler(command);
     let mut encoded = serde_json::to_string(&reply).unwrap_or_else(|_| "{\"ok\":false}".into());
@@ -329,6 +350,47 @@ pub fn pids_holding_lock(path: &Path) -> Vec<u32> {
         }
     }
     pids
+}
+
+fn remove_stale_socket(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(path),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("refusing to replace non-socket path {}", path.display()),
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn peer_allowed(stream: &UnixStream) -> bool {
+    peer_uid(stream)
+        .map(|uid| uid == unsafe { libc::geteuid() } || uid == 0)
+        .unwrap_or(false)
+}
+
+fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
+    let fd = stream.as_raw_fd();
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut libc::ucred as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(cred.uid)
 }
 
 pub fn inspect_window_holder(current_exe: &Path) -> Option<(u32, ExistingWindowDecision)> {

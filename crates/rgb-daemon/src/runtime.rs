@@ -14,7 +14,7 @@ use rgb_core::ipc::{
 };
 use rgb_core::ownership::OwnershipTable;
 use rgb_core::profile::Profile;
-use rgb_core::store::ProfileStore;
+use rgb_core::store::{sanitize_profile_name, ProfileStore};
 use rgb_core::VERSION;
 use rgb_g512::OptionalG512Backend;
 use rgb_lianli::LianLiBackend;
@@ -490,7 +490,10 @@ impl DaemonRuntime {
                 match import_lianli_config(&path) {
                     Ok(mut profile) => {
                         if let Some(name) = save_as {
-                            profile.name = name;
+                            match sanitize_profile_name(&name) {
+                                Ok(name) => profile.name = name,
+                                Err(err) => return DaemonResponse::error(err.to_string()),
+                            }
                         }
                         match self.store.save(&profile) {
                             Ok(saved) => DaemonResponse::ok(serde_json::json!({
@@ -748,7 +751,10 @@ impl DaemonRuntime {
         match imported {
             Ok(mut profile) => {
                 if let Some(name) = save_as {
-                    profile.name = name;
+                    match sanitize_profile_name(&name) {
+                        Ok(name) => profile.name = name,
+                        Err(err) => return DaemonResponse::error(err.to_string()),
+                    }
                 }
                 match self.store.save(&profile) {
                     Ok(saved) => DaemonResponse::ok(serde_json::json!({
@@ -1581,20 +1587,6 @@ fn scale_effect(effect: &Effect, percent: u8) -> Effect {
             fill: fill.map(|c| scale_color(c, percent)),
         },
     }
-}
-
-fn sanitize_profile_name(name: &str) -> rgb_core::Result<String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-    {
-        return Err(rgb_core::CoreError::InvalidProfile(
-            "profile name must be a simple file stem".into(),
-        ));
-    }
-    Ok(trimmed.to_string())
 }
 
 fn restore_openrgb_effect(device: &serde_json::Value, colors: &[Rgb]) -> Effect {

@@ -669,7 +669,7 @@ fn draw_channel_cards(
         ui.label("No fan or pump channels reported.");
         return;
     }
-    let width = (ui.ctx().screen_rect().width() - 48.0).min(ui.available_width());
+    let width = (ui.ctx().content_rect().width() - 48.0).min(ui.available_width());
     let cols = if width < 520.0 {
         1
     } else if width < 780.0 {

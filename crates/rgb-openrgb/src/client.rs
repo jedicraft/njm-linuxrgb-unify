@@ -8,7 +8,7 @@ use crate::protocol::{
 use crate::protocol::{OpenRgbController, OpenRgbMode};
 use rgb_core::color::Rgb;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 /// Synchronous OpenRGB SDK client (protocol v5, compatible with OpenRGB 1.0rc2).
@@ -19,7 +19,18 @@ pub struct OpenRgbClient {
 
 impl OpenRgbClient {
     pub fn connect(addr: impl ToSocketAddrs) -> Result<Self> {
-        let stream = TcpStream::connect(addr)?;
+        let addrs: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
+        if addrs.is_empty() {
+            return Err(OpenRgbError::Protocol(
+                "OpenRGB address did not resolve".into(),
+            ));
+        }
+        if addrs.iter().any(|addr| !addr.ip().is_loopback()) {
+            return Err(OpenRgbError::Protocol(
+                "refusing non-loopback OpenRGB address".into(),
+            ));
+        }
+        let stream = TcpStream::connect(addrs.as_slice())?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         stream.set_nodelay(true)?;
@@ -66,9 +77,13 @@ impl OpenRgbClient {
         if response.payload.len() < 4 {
             return Err(OpenRgbError::Protocol("controller count too short".into()));
         }
-        Ok(u32::from_le_bytes(
-            response.payload[0..4].try_into().unwrap(),
-        ))
+        let count = u32::from_le_bytes(response.payload[0..4].try_into().unwrap());
+        if count > crate::protocol::MAX_CONTROLLERS {
+            return Err(OpenRgbError::Protocol(format!(
+                "controller count {count} exceeds limit"
+            )));
+        }
+        Ok(count)
     }
 
     pub fn controller_data(&mut self, index: u32) -> Result<OpenRgbController> {
@@ -127,6 +142,12 @@ impl OpenRgbClient {
             let mut header_buf = [0u8; HEADER_LEN];
             self.stream.read_exact(&mut header_buf)?;
             let header = Packet::decode_header(&header_buf)?;
+            if header.size > crate::protocol::MAX_PACKET_BYTES {
+                return Err(OpenRgbError::Protocol(format!(
+                    "OpenRGB packet size {} exceeds limit",
+                    header.size
+                )));
+            }
             let mut payload = vec![0u8; header.size as usize];
             if header.size > 0 {
                 self.stream.read_exact(&mut payload)?;

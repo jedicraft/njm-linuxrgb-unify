@@ -1,8 +1,34 @@
 use crate::error::{CoolerControlError, Result};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
+
+/// CoolerControl is a local HTTP API. rgb-master never speaks TLS to it and
+/// never sends the access token off the loopback interface.
+pub const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+pub fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>()
+        .map(|addr| addr.is_loopback())
+        .unwrap_or(false)
+}
+
+fn reject_http_token(value: &str, what: &str) -> Result<()> {
+    if value.is_empty()
+        || value
+            .bytes()
+            .any(|byte| byte == b'\r' || byte == b'\n' || byte == b' ' || byte == b'\0')
+    {
+        return Err(CoolerControlError::msg(format!(
+            "invalid CoolerControl {what}"
+        )));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
@@ -48,11 +74,21 @@ pub fn request(
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
 ) -> Result<HttpResponse> {
+    if !is_loopback_host(host) {
+        return Err(CoolerControlError::msg(format!(
+            "CoolerControl host must be loopback, got {host}"
+        )));
+    }
+    reject_http_token(host, "host")?;
+    reject_http_token(method, "method")?;
+    if !path.starts_with('/') || path.bytes().any(|byte| byte == b'\r' || byte == b'\n') {
+        return Err(CoolerControlError::msg("invalid CoolerControl path"));
+    }
     let addr = (host, port)
         .to_socket_addrs()
         .map_err(|err| CoolerControlError::Unreachable(err.to_string()))?
-        .next()
-        .ok_or_else(|| CoolerControlError::Unreachable(format!("no address for {host}:{port}")))?;
+        .find(|addr| addr.ip().is_loopback())
+        .ok_or_else(|| CoolerControlError::Unreachable(format!("no loopback address for {host}:{port}")))?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
         .map_err(|err| CoolerControlError::Unreachable(err.to_string()))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -84,16 +120,31 @@ fn read_response(stream: &mut TcpStream) -> Result<HttpResponse> {
             break;
         }
         buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > MAX_HTTP_RESPONSE_BYTES {
+            return Err(CoolerControlError::msg(
+                "CoolerControl HTTP response exceeds size limit",
+            ));
+        }
         if let Some(header_end) = find_header_end(&buf) {
             let headers = parse_headers(&buf[..header_end])?;
             let body_start = header_end + 4;
             if let Some(len) = content_length(&headers) {
+                if body_start.saturating_add(len) > MAX_HTTP_RESPONSE_BYTES {
+                    return Err(CoolerControlError::msg(
+                        "CoolerControl HTTP response exceeds size limit",
+                    ));
+                }
                 while buf.len() < body_start + len {
                     let n = stream.read(&mut tmp)?;
                     if n == 0 {
                         break;
                     }
                     buf.extend_from_slice(&tmp[..n]);
+                    if buf.len() > MAX_HTTP_RESPONSE_BYTES {
+                        return Err(CoolerControlError::msg(
+                            "CoolerControl HTTP response exceeds size limit",
+                        ));
+                    }
                 }
                 let body = buf.get(body_start..body_start + len).unwrap_or(&[]).to_vec();
                 return Ok(HttpResponse {

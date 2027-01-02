@@ -24,9 +24,7 @@ impl Profile {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.name.trim().is_empty() {
-            return Err(CoreError::InvalidProfile("profile name is empty".into()));
-        }
+        crate::store::sanitize_profile_name(&self.name)?;
         for (key, device) in &self.devices {
             if device.id.is_empty() {
                 return Err(CoreError::InvalidProfile(format!(
