@@ -980,8 +980,10 @@ fn libc_o_nofollow() -> i32 {
     libc::O_NOFOLLOW
 }
 
-fn files_equal(left: &Path, right: &Path) -> bool {
-    match (fs::symlink_metadata(left), fs::symlink_metadata(right)) {
+fn files_equal(source: &Path, dest: &Path) -> bool {
+    // Follow a source symlink so a repeated import of the same media reuses
+    // the staged copy. Never follow a destination symlink.
+    match (fs::metadata(source), fs::symlink_metadata(dest)) {
         (Ok(a), Ok(b)) if a.is_file() && b.is_file() => a.len() == b.len(),
         _ => false,
     }
